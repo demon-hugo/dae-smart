@@ -218,6 +218,9 @@ func applyGroupConfigPatch(
 			}
 		}
 	}
+	if document.Policy.Kind == "smart" && !reflect.DeepEqual(updated.Config, document.Config) {
+		return nativeapi.GroupConfigDocument{}, false, &nativeapi.APIError{Status: 422, Code: "unsupported_value", Message: "smart schedules checks every five minutes and does not use tolerance"}
+	}
 	// The contract judges tolerance against the policy the patch results in:
 	// only the latency-testing policy has one. A non-null tolerance that this
 	// patch changed on any other policy is unsupported. An empty Kind means the

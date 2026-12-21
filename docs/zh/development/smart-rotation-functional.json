@@ -1,0 +1,196 @@
+{
+  "fault4": {
+    "fault": {
+      "alternate": 1,
+      "concurrent": 32,
+      "deliveries": 34,
+      "duplicates": 0,
+      "established_completed": true,
+      "family": "4",
+      "initial": 5
+    },
+    "learning": {
+      "real_samples": 34,
+      "sites": 1,
+      "speed_keys": 0
+    }
+  },
+  "fault6": {
+    "fault": {
+      "alternate": 8,
+      "concurrent": 32,
+      "deliveries": 34,
+      "duplicates": 0,
+      "established_completed": true,
+      "family": "6",
+      "initial": 7
+    },
+    "learning": {
+      "real_samples": 34,
+      "sites": 1,
+      "speed_keys": 0
+    }
+  },
+  "outage": {
+    "learning": {
+      "real_samples": 4,
+      "sites": 2,
+      "speed_keys": 0
+    },
+    "outage": {
+      "deliveries": 44,
+      "duplicates": 0,
+      "idle_udp_frozen": true,
+      "recoveries": 2,
+      "shared_exits": 20,
+      "silent": 40,
+      "skipped": 40,
+      "tcp_freeze_ms": [
+        6995,
+        6984
+      ]
+    }
+  },
+  "route4": {
+    "learning": {
+      "real_samples": 2,
+      "sites": 1,
+      "speed_keys": 0
+    },
+    "routing": {
+      "family": "4",
+      "held_completed": true,
+      "policy": "smart",
+      "stages": [
+        {
+          "direct": true,
+          "dns": "198.18.0.2",
+          "node": 9,
+          "stage": "before"
+        },
+        {
+          "direct": true,
+          "dns": "198.18.0.2",
+          "node": 9,
+          "stage": "after"
+        }
+      ]
+    }
+  },
+  "route6": {
+    "learning": {
+      "real_samples": 2,
+      "sites": 1,
+      "speed_keys": 0
+    },
+    "routing": {
+      "family": "6",
+      "held_completed": true,
+      "policy": "smart",
+      "stages": [
+        {
+          "direct": true,
+          "dns": "fd00:201::2",
+          "node": 8,
+          "stage": "before"
+        },
+        {
+          "direct": true,
+          "dns": "fd00:201::2",
+          "node": 8,
+          "stage": "after"
+        }
+      ]
+    }
+  },
+  "speed4": {
+    "learning": {
+      "real_samples": 9,
+      "sites": 1,
+      "speed_keys": 1
+    },
+    "speed": {
+      "deliveries": 9,
+      "mode": "degraded",
+      "nodes": [
+        6,
+        6,
+        6,
+        6,
+        6,
+        6,
+        10,
+        10,
+        10
+      ],
+      "transfer_ms": [
+        103.8,
+        103.6,
+        103.1,
+        853.7,
+        854.3,
+        854,
+        103.3,
+        103,
+        102.6
+      ]
+    }
+  },
+  "speed6": {
+    "learning": {
+      "real_samples": 9,
+      "sites": 1,
+      "speed_keys": 1
+    },
+    "speed": {
+      "deliveries": 9,
+      "mode": "limited",
+      "nodes": [
+        10,
+        10,
+        10,
+        10,
+        10,
+        10,
+        9,
+        9,
+        10
+      ],
+      "transfer_ms": [
+        103.9,
+        103.1,
+        103.1,
+        854.3,
+        854.1,
+        854.8,
+        852.7,
+        853.2,
+        854.8
+      ]
+    }
+  },
+  "udp4": {
+    "learning": {
+      "real_samples": 459,
+      "sites": 0,
+      "speed_keys": 0
+    },
+    "result": {
+      "errors": 0,
+      "passed": true,
+      "successes": 311
+    }
+  },
+  "udp6": {
+    "learning": {
+      "real_samples": 462,
+      "sites": 0,
+      "speed_keys": 0
+    },
+    "result": {
+      "errors": 0,
+      "passed": true,
+      "successes": 313
+    }
+  }
+}

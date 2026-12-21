@@ -124,6 +124,8 @@ func digest(value string) string {
 
 func policyKind(policy consts.DialerSelectionPolicy) string {
 	switch policy {
+	case consts.DialerSelectionPolicy_Smart:
+		return "smart"
 	case consts.DialerSelectionPolicy_Select:
 		return "selector"
 	case consts.DialerSelectionPolicy_Fixed:
@@ -294,13 +296,18 @@ func groupConfigOf(item userGroup) nativeapi.GroupConfig {
 	if extension.UDPCheckDNS == nil {
 		extension.UDPCheckDNS = []string{}
 	}
+	if item.policy.Policy == consts.DialerSelectionPolicy_Smart {
+		seconds := 300
+		config.CheckInterval = &seconds
+		config.Tolerance = nil
+	}
 	config.XDae = extension
 	return config
 }
 
 func groupCapabilitiesOf(item userGroup, patchEnabled bool) nativeapi.GroupCapabilities {
 	mutableConfig := []string{}
-	if patchEnabled {
+	if patchEnabled && item.policy.Policy != consts.DialerSelectionPolicy_Smart {
 		mutableConfig = append(mutableConfig, "check_interval")
 		// tolerance only exists for the latency-testing policy. Advertising it
 		// on a selector or fixed group promised a write the patch rejects.
@@ -375,12 +382,115 @@ func (p *nativeAPIProvider) GetGroup(ctx context.Context, groupID string) (*nati
 		Members:        members,
 		Config:         groupConfigOf(item),
 		Runtime: nativeapi.GroupRuntime{
+			Smart:     item.group.SmartStats(),
 			Selection: selectionPair(item),
 			Health:    groupMemberHealth(item),
 		},
 		Capabilities: groupCapabilitiesOf(item, p.GroupConfigPatchAvailable()),
 	}
 	return group, nil
+}
+
+func (p *nativeAPIProvider) GetGroupSmartDecisions(ctx context.Context, groupID string, siteLimit, eventLimit int) (*nativeapi.SmartDecisions, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	active, err := p.activeGeneration()
+	if err != nil {
+		return nil, err
+	}
+	item, ok := active.findGroup(groupID)
+	if !ok {
+		return nil, nativeapi.NewAPIError(404, "resource_not_found", "group not found")
+	}
+	if item.policy.Policy != consts.DialerSelectionPolicy_Smart || !item.group.IsSmart() {
+		return nil, nativeapi.NewAPIError(422, "unsupported_value", "smart decisions require policy smart")
+	}
+	snapshot, err := item.group.SmartDecisions(-1, siteLimit, eventLimit)
+	if err != nil {
+		return nil, nativeapi.NewAPIError(422, "unsupported_value", "smart decisions require policy smart")
+	}
+	return smartDecisionsOf(item.group, snapshot), nil
+}
+
+var smartDecisionBucketNames = [4]string{"tcp4", "tcp6", "udp4", "udp6"}
+
+func smartDecisionsOf(group *outbound.DialerGroup, snapshot outbound.SmartDecisionsSnapshot) *nativeapi.SmartDecisions {
+	out := &nativeapi.SmartDecisions{
+		ObservedAt: snapshot.ObservedAt.UTC().Format(time.RFC3339Nano),
+		Sites:      make([]nativeapi.SmartDecisionSite, 0, len(snapshot.Sites)),
+		Events:     make([]nativeapi.SmartDecisionEvent, 0, len(snapshot.Events)),
+	}
+	for _, site := range snapshot.Sites {
+		view := nativeapi.SmartDecisionSite{
+			SiteID: shortSmartSiteID(site.SiteID),
+			Site:   site.Label,
+			UsedAt: site.UsedAt.UTC().Format(time.RFC3339Nano),
+			TCP4:   smartBucketDecisionOf(group, site.Buckets[0]),
+			TCP6:   smartBucketDecisionOf(group, site.Buckets[1]),
+			UDP4:   smartBucketDecisionOf(group, site.Buckets[2]),
+			UDP6:   smartBucketDecisionOf(group, site.Buckets[3]),
+		}
+		out.Sites = append(out.Sites, view)
+	}
+	for _, event := range snapshot.Events {
+		view := nativeapi.SmartDecisionEvent{
+			At: event.At.UTC().Format(time.RFC3339Nano), SiteID: shortSmartSiteID(event.SiteID), Site: event.Label,
+			Bucket: smartDecisionBucketNames[event.Bucket], Reason: event.Reason,
+		}
+		if event.From >= 0 {
+			view.FromMemberID = memberIDAt(group, event.From)
+		}
+		if event.To >= 0 {
+			view.ToMemberID = memberIDAt(group, event.To)
+		}
+		if event.LatencyMs > 0 {
+			v := event.LatencyMs
+			view.LatencyMs = &v
+		}
+		if event.BestMs > 0 {
+			v := event.BestMs
+			view.BestMs = &v
+		}
+		if event.SlowWindows > 0 {
+			v := event.SlowWindows
+			view.SlowWindows = &v
+		}
+		if event.Failures > 0 {
+			v := event.Failures
+			view.Failures = &v
+		}
+		out.Events = append(out.Events, view)
+	}
+	return out
+}
+
+func smartBucketDecisionOf(group *outbound.DialerGroup, decision outbound.SmartBucketDecision) *nativeapi.SmartDecisionBucket {
+	if !decision.Present {
+		return nil
+	}
+	view := &nativeapi.SmartDecisionBucket{
+		Samples: decision.Samples, Failures: decision.Failures, SlowWindows: decision.Slow, Confirmed: decision.Confirmed,
+	}
+	if decision.Member >= 0 {
+		view.MemberID = memberIDAt(group, decision.Member)
+	}
+	if decision.Samples > 0 {
+		avg := decision.AverageMs
+		view.AverageResponseMs = &avg
+	}
+	if !decision.UpdatedAt.IsZero() {
+		updated := decision.UpdatedAt.UTC().Format(time.RFC3339Nano)
+		view.UpdatedAt = &updated
+	}
+	return view
+}
+
+func shortSmartSiteID(id string) string {
+	if len(id) > 12 {
+		return id[:12]
+	}
+	return id
 }
 
 func (p *nativeAPIProvider) GetGroupConfig(ctx context.Context, groupID string) (nativeapi.GroupConfigDocument, string, error) {

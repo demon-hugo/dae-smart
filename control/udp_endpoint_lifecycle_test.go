@@ -45,6 +45,29 @@ func newTestEndpoint(conn netproxy.PacketConn) *UdpEndpoint {
 	return &UdpEndpoint{conn: conn}
 }
 
+func TestUdpPendingReplyStateLazy(t *testing.T) {
+	ue := &UdpEndpoint{}
+	if ue.pendingReply.Load() != nil {
+		t.Fatal("pending reply state allocated eagerly")
+	}
+	peer := netip.MustParseAddrPort("192.0.2.1:53")
+	ue.rememberPendingReplyPeer(peer.String())
+	state := ue.pendingReply.Load()
+	if state == nil || state.count != 1 {
+		t.Fatal("pending reply peer not recorded")
+	}
+	if !ue.acceptsInitialReplyFrom(peer) {
+		t.Fatal("recorded peer was rejected")
+	}
+	ue.clearPendingReplyPeers()
+	if ue.pendingReply.Load() != nil {
+		t.Fatal("pending reply state retained after first reply")
+	}
+	if ue.acceptsInitialReplyFrom(peer) {
+		t.Fatal("cleared peer was accepted without a destination")
+	}
+}
+
 // The ss/vmess regression: protocol dialers that return the encapsulated
 // datagram size (len(payload)+overhead) must NOT be treated as a short write.
 func TestUdpEndpointWriteToAcceptsOverheadReturn(t *testing.T) {

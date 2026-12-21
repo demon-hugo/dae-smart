@@ -12,6 +12,7 @@ import (
 	stderrors "errors"
 	"io"
 	"net"
+	"sync"
 	"syscall"
 	"time"
 
@@ -60,8 +61,8 @@ func relayFastCopy(ctx context.Context, dst netproxy.Conn, src netproxy.Conn, re
 	// sets SetReadDeadline(past) on both connections, which causes io.Copy to
 	// return with a timeout error, unblocking the pending direction immediately.
 
-	dstTCP, dstOk := unwrapRelayTCPConn(dst)
-	srcTCP, srcOk := unwrapRelayTCPConn(src)
+	dstTCP, dstOk := relaySpliceTCPConn(dst)
+	srcTCP, srcOk := relaySpliceTCPConn(src)
 
 	// Fast path: both sides are plain TCP connections
 	if dstOk && srcOk {
@@ -93,10 +94,15 @@ func relayFastCopy(ctx context.Context, dst netproxy.Conn, src netproxy.Conn, re
 		// The bare io.Copy shortcut is legal only when neither record nor
 		// onActive is set: io.Copy cannot refresh lastActiveNano, and the
 		// idle watchdog is armed unconditionally by relayCore.run.
-		if record == nil && onActive == nil {
+		down, _ := src.(*smartTCPConn)
+		up, _ := dst.(*smartTCPConn)
+		if down == nil && up == nil && record == nil && onActive == nil {
 			return io.Copy(dstTCP, srcTCP)
 		}
-		return relaySpliceCopyExact(ctx, dstTCP, srcTCP, record, onActive)
+		if down != nil || up != nil {
+			return relaySmartTCP(ctx, dstTCP, srcTCP, record, onActive, down, up)
+		}
+		return relaySpliceObserved(ctx, dstTCP, srcTCP, record, onActive, down, up)
 	}
 
 	// Fallback: use WriterTo if available, or buffered copy
@@ -119,22 +125,116 @@ func relayFastCopy(ctx context.Context, dst netproxy.Conn, src netproxy.Conn, re
 	return relayCopyLoop(ctx, dst, src, buf, record, onActive)
 }
 
+// Short Smart exchanges often fit in one read followed by EOF. Avoid
+// reserving two pipe FDs per direction while waiting for those bytes.
+// Bound the copy by cumulative bytes, even for fragmented streams.
+const smartRelayPrefixSize = 2048
+
+var smartRelayBuffers = sync.Pool{New: func() any { return new([smartRelayPrefixSize]byte) }}
+
+func relaySmartTCP(ctx context.Context, dst, src *net.TCPConn, record, onActive func(int64), down, up *smartTCPConn) (int64, error) {
+	record = normalizeTrafficRecord(record)
+	onActive = normalizeTrafficRecord(onActive)
+	buf := smartRelayBuffers.Get().(*[smartRelayPrefixSize]byte)
+	written := 0
+	for written < len(buf) {
+		if ctx != nil && ctx.Err() != nil {
+			smartRelayBuffers.Put(buf)
+			return int64(written), ctx.Err()
+		}
+		var before time.Time
+		if down != nil && down.firstByteNano.Load() != 0 {
+			before = time.Now()
+		}
+		n, err := src.Read(buf[:len(buf)-written])
+		if n > 0 {
+			if down != nil {
+				down.download(before, time.Now(), n)
+			}
+			nw, ew := dst.Write(buf[:n])
+			if nw > 0 {
+				if up != nil {
+					up.observation.sentAt(time.Now())
+					up = nil
+				}
+				written += nw
+				record(int64(nw))
+				onActive(int64(nw))
+			}
+			if ew != nil || nw != n {
+				smartRelayBuffers.Put(buf)
+				if ew == nil {
+					ew = io.ErrShortWrite
+				}
+				return int64(written), ew
+			}
+		}
+		if err != nil {
+			smartRelayBuffers.Put(buf)
+			if err == io.EOF {
+				return int64(written), nil
+			}
+			if down != nil && smartPeerError(err) {
+				down.observation.failed()
+			}
+			return int64(written), err
+		}
+	}
+	smartRelayBuffers.Put(buf)
+	// Both sockets now point past the prefix. Even a failed pipe setup
+	// must resume at this position, with the original observation.
+	n, err := relaySpliceObserved(ctx, dst, src, record, onActive, down, up)
+	return int64(written) + n, err
+}
+
 func relaySpliceCopyExact(ctx context.Context, dst, src *net.TCPConn, record func(int64), onActive func(int64)) (int64, error) {
+	return relaySpliceObserved(ctx, dst, src, record, onActive, nil, nil)
+}
+
+// Only this copy loop understands the Smart observer. Keep it opaque to
+// gather writes, raw socket consumers and the generic io.Copy shortcut.
+func relaySpliceTCPConn(c netproxy.Conn) (*net.TCPConn, bool) {
+	if observed, ok := c.(*smartTCPConn); ok {
+		tcp, plain := observed.Conn.(*net.TCPConn)
+		return tcp, plain
+	}
+	return unwrapRelayTCPConn(c)
+}
+
+func relaySpliceFallback(ctx context.Context, dst, src *net.TCPConn, record, onActive func(int64), down, up *smartTCPConn) (int64, error) {
+	if down == nil && up == nil {
+		return relayChunkedSpliceCopy(ctx, dst, src, record, onActive)
+	}
+	// Chunk-level io.Copy cannot distinguish first read from first write.
+	// No bytes have been consumed when pipe or raw socket setup fails.
+	var reader, writer netproxy.Conn = src, dst
+	if down != nil {
+		reader = down
+	}
+	if up != nil {
+		writer = up
+	}
+	buf := relayCopyBufferPool.Get().(*[]byte)
+	defer relayCopyBufferPool.Put(buf)
+	return relayCopyLoop(ctx, writer, reader, *buf, record, onActive)
+}
+
+func relaySpliceObserved(ctx context.Context, dst, src *net.TCPConn, record, onActive func(int64), down, up *smartTCPConn) (int64, error) {
 	record = normalizeTrafficRecord(record)
 	onActive = normalizeTrafficRecord(onActive)
 
 	srcRaw, err := src.SyscallConn()
 	if err != nil {
-		return relayChunkedSpliceCopy(ctx, dst, src, record, onActive)
+		return relaySpliceFallback(ctx, dst, src, record, onActive, down, up)
 	}
 	dstRaw, err := dst.SyscallConn()
 	if err != nil {
-		return relayChunkedSpliceCopy(ctx, dst, src, record, onActive)
+		return relaySpliceFallback(ctx, dst, src, record, onActive, down, up)
 	}
 
 	pipe, err := getRelaySplicePipe()
 	if err != nil {
-		return relayChunkedSpliceCopy(ctx, dst, src, record, onActive)
+		return relaySpliceFallback(ctx, dst, src, record, onActive, down, up)
 	}
 	defer putRelaySplicePipe(pipe)
 
@@ -150,7 +250,22 @@ func relaySpliceCopyExact(ctx context.Context, dst, src *net.TCPConn, record fun
 		}
 
 		if inPipe == 0 {
+			var before time.Time
+			if down != nil && down.firstByteNano.Load() != 0 {
+				before = time.Now()
+			}
 			n, err := spliceSocketToPipe(srcRaw, pipe.writeFD, relaySpliceMaxStep)
+			if down != nil {
+				if n > 0 {
+					// Measure at ingress, before a blocked client can delay delivery.
+					down.download(before, time.Now(), n)
+					if down.transferDone.Load() {
+						down = nil
+					}
+				} else if err != io.EOF && smartPeerError(err) {
+					down.observation.failed()
+				}
+			}
 			if n > 0 {
 				inPipe = n
 				pipe.data += n
@@ -168,6 +283,10 @@ func relaySpliceCopyExact(ctx context.Context, dst, src *net.TCPConn, record fun
 
 		n, err := splicePipeToSocket(dstRaw, pipe.readFD, inPipe)
 		if n > 0 {
+			if up != nil {
+				up.observation.sentAt(time.Now())
+				up = nil
+			}
 			inPipe -= n
 			pipe.data -= n
 			written += int64(n)
@@ -349,6 +468,6 @@ func shouldUseRelayFastPath(dst netproxy.Conn, src netproxy.Conn) bool {
 }
 
 func isRelayFastPathWhitelistedConn(c netproxy.Conn) bool {
-	_, ok := unwrapRelayTCPConn(c)
+	_, ok := relaySpliceTCPConn(c)
 	return ok
 }

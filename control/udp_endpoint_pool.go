@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/daeuniverse/dae/common/consts"
+	commonerrors "github.com/daeuniverse/dae/common/errors"
 	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/outbound/netproxy"
@@ -47,18 +48,19 @@ type udpConnStateOwner interface {
 }
 
 type UdpEndpoint struct {
-	conn netproxy.PacketConn
+	smartObservation *smartFlow
+	conn             netproxy.PacketConn
 	// writeBatch, when non-nil, aggregates outgoing datagrams and flushes
 	// them through the transport's batched writer (netproxy.PacketBatchWriter,
 	// e.g. sendmmsg on direct UDP). See udp_write_batch.go.
 	writeBatch    *udpWriteBatchAggregator
 	expiresAtNano atomic.Int64
 	handler       UdpHandler
-	// NatTimeout is guarded by natTimeoutMu after endpoint creation.
-	NatTimeout   time.Duration
-	natTimeoutMu sync.RWMutex
-	closeOnce    sync.Once
-	closeErr     error
+	// natTimeoutNano stores NatTimeout as Unix nanoseconds for lock-free
+	// per-packet reads on the UDP fast path.
+	natTimeoutNano atomic.Int64
+	closeOnce      sync.Once
+	closeErr       error
 
 	// lastRefreshNano tracks the last TTL refresh time for throttling.
 	// Reduces atomic store + time.Now() frequency under high QPS from every packet to ~5/sec max.
@@ -100,13 +102,12 @@ type UdpEndpoint struct {
 	initialWritesPending atomic.Int32
 	respConnMu           sync.Mutex
 
-	// pendingReplyPeers keeps a small ring of recently written upstream peers
-	// while the endpoint is still probing. The first reply must match one of
-	// these peers before the endpoint is promoted to established state.
-	pendingReplyMu        sync.Mutex
-	pendingReplyPeers     [udpEndpointPendingReplyPeerLimit]netip.AddrPort
-	pendingReplyPeerCount int
-	pendingReplyPeerNext  int
+	// pendingReply keeps a small ring of recently written upstream peers while
+	// the endpoint is still probing. The first reply must match one of these
+	// peers before the endpoint is promoted to established state. The ring is
+	// allocated lazily and released once the first reply arrives, so endpoints
+	// that do not need the guard (and established endpoints) keep no ring.
+	pendingReply atomic.Pointer[udpEndpointPendingReplyState]
 
 	Dialer   *dialer.Dialer
 	Outbound *outbound.DialerGroup
@@ -667,15 +668,43 @@ func (p *UdpEndpointPool) createEndpointLocked(key UdpEndpointKey, createOption 
 		return nil, err
 	}
 	udpConn, err := dialOption.Dialer.DialContext(ctx, dialOption.Network, dialOption.Target)
+	if err != nil && dialOption.SmartTicket != nil {
+		smartRetries := 0
+		for err != nil && dialOption.SmartTicket != nil {
+			ticket := dialOption.SmartTicket
+			if ctx.Err() == nil && smartPeerError(err) {
+				ticket.Failure()
+			}
+			if smartRetries >= 2 || ctx.Err() != nil || commonerrors.IsCanceledOrClosed(err) ||
+				dialOption.Outbound.PinsSelection(outbound.SelectionNetworkUDP) {
+				break
+			}
+			old := dialOption.Dialer
+			retryOption, retryErr := createOption.GetDialOption(ctx)
+			if retryErr != nil {
+				err = retryErr
+				break
+			}
+			if retryOption == nil || retryOption.Dialer == nil || retryOption.Dialer == old {
+				break
+			}
+			ticket.Retry()
+			smartRetries++
+			dialOption = retryOption
+			udpConn, err = dialOption.Dialer.DialContext(ctx, dialOption.Network, dialOption.Target)
+		}
+		if err != nil {
+			if shouldCacheUdpEndpointCreateFailure(err) {
+				p.cacheFailureLocked(key, createOption.Log)
+			}
+			return nil, err
+		}
+		goto dialSuccess
+	}
 	if err != nil {
 		reportUdpEndpointDialCreateFailure(key, dialOption, err, !shouldForceMarkUnavailableOnProxyDialError(err))
 		if shouldForceMarkUnavailableOnProxyDialError(err) {
-			// Use a fresh timeout context for the retry to avoid inheriting a
-			// nearly-expired deadline from the first dial attempt. When the first
-			// dial consumes most of DefaultDialTimeout (e.g. network unreachable
-			// after a long timeout), the second dial would otherwise immediately
-			// fail with context.DeadlineExceeded and incorrectly penalize the new
-			// dialer selected by GetDialOption.
+			// Keep ordinary policies' existing recovery behavior.
 			retryCtx, retryCancel := context.WithTimeout(baseCtx, consts.DefaultDialTimeout)
 			retryOption, retryErr := createOption.GetDialOption(retryCtx)
 			if retryErr == nil {
@@ -696,39 +725,39 @@ func (p *UdpEndpointPool) createEndpointLocked(key UdpEndpointKey, createOption 
 		}
 		return nil, err
 	}
+
 dialSuccess:
 	packetConn, ok := udpConn.(netproxy.PacketConn)
 	if !ok {
 		_ = udpConn.Close()
 		return nil, fmt.Errorf("protocol does not support udp")
 	}
-	ue := &UdpEndpoint{
-		conn:              packetConn,
-		handler:           createOption.Handler,
-		NatTimeout:        effectiveUdpEndpointNatTimeout(dialOption.Dialer, createOption.NatTimeout),
-		Dialer:            dialOption.Dialer,
-		Outbound:          dialOption.Outbound,
-		SniffedDomain:     dialOption.SniffedDomain,
-		DialTarget:        dialOption.Target,
-		lAddr:             key.Src,
-		log:               createOption.Log,
-		poolRef:           p,
-		poolKey:           key,
-		udpConnStateOwner: createOption.ConnStateOwner,
-		drainTracker:      createOption.DrainTracker,
-		lifecycleProfile:  newDataSessionLifecycleProfile(dialOption.Dialer),
-		endpointNetworkType: func() dialer.NetworkType {
-			if dialOption.NetworkType != nil {
-				return *dialOption.NetworkType
-			}
-			return dialer.NetworkType{
-				L4Proto:         consts.L4ProtoStr_UDP,
-				IpVersion:       consts.IpVersionFromAddr(key.Src.Addr()),
-				IsDns:           false,
-				UdpHealthDomain: dialer.UdpHealthDomainData,
-			}
-		}(),
+	ue, smartObservation := allocUdpEndpoint(baseCtx, dialOption.SmartTicket)
+	ue.conn = packetConn
+	ue.smartObservation = smartObservation
+	ue.handler = createOption.Handler
+	ue.Dialer = dialOption.Dialer
+	ue.Outbound = dialOption.Outbound
+	ue.SniffedDomain = dialOption.SniffedDomain
+	ue.DialTarget = dialOption.Target
+	ue.lAddr = key.Src
+	ue.log = createOption.Log
+	ue.poolRef = p
+	ue.poolKey = key
+	ue.udpConnStateOwner = createOption.ConnStateOwner
+	ue.drainTracker = createOption.DrainTracker
+	ue.lifecycleProfile = newDataSessionLifecycleProfile(dialOption.Dialer)
+	if dialOption.NetworkType != nil {
+		ue.endpointNetworkType = *dialOption.NetworkType
+	} else {
+		ue.endpointNetworkType = dialer.NetworkType{
+			L4Proto:         consts.L4ProtoStr_UDP,
+			IpVersion:       consts.IpVersionFromAddr(key.Src.Addr()),
+			IsDns:           false,
+			UdpHealthDomain: dialer.UdpHealthDomainData,
+		}
 	}
+	ue.setNatTimeout(effectiveUdpEndpointNatTimeout(dialOption.Dialer, createOption.NatTimeout))
 	if udpWriteBatchOptedIn() {
 		if _, ok := packetConn.(netproxy.PacketBatchWriter); ok {
 			ue.writeBatch = newUDPWriteBatchAggregator(ue)

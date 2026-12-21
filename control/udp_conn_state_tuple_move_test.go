@@ -73,6 +73,20 @@ func TestTrackUdpConnStateTuplePairMovesPins(t *testing.T) {
 	}
 }
 
+func TestTrackUdpConnStateTuplePairSteadyNoAlloc(t *testing.T) {
+	manager := NewSessionManager(context.Background())
+	src := netip.MustParseAddrPort("192.0.2.43:41003")
+	dst := netip.MustParseAddrPort("198.51.100.43:443")
+	ue := &UdpEndpoint{udpConnStateOwner: manager}
+	ue.TrackUdpConnStateTuplePair(src, dst)
+	if allocs := testing.AllocsPerRun(100, func() {
+		ue.TrackUdpConnStateTuplePair(src, dst)
+	}); allocs != 0 {
+		t.Fatalf("steady tuple tracking allocations = %v, want 0", allocs)
+	}
+	ue.releaseTrackedUdpConnState()
+}
+
 // TestTrackUdpConnStateTuplePairKeepsSharedTuple is the "do not over-release"
 // second half: when the same tuple is tracked by two endpoints, one
 // endpoint's pair change must only drop its own reference. The physical

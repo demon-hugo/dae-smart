@@ -40,6 +40,7 @@ type DialerGroup struct {
 
 	Dialers []*dialer.Dialer
 
+	smart            atomic.Pointer[smartGroup]
 	selectionState   atomic.Pointer[dialerGroupSelectionState]
 	selectionStateMu sync.Mutex
 	selectionWriteMu sync.Mutex
@@ -154,6 +155,9 @@ func NewDialerGroup(
 		checkTolerance:      option.CheckTolerance,
 		aliveChangeCallback: aliveChangeCallback,
 	}
+	if p.Policy == consts.DialerSelectionPolicy_Smart {
+		group.smart.Store(group.newSmartGroup(p.smart))
+	}
 	state := group.buildSelectionState(p, true)
 	group.registerAliveDialerSets(state.aliveDialerSets)
 	group.selectionState.Store(state)
@@ -220,6 +224,9 @@ func (g *DialerGroup) SetSelectionPolicy(policy DialerSelectionPolicy) {
 	defer g.selectionStateMu.Unlock()
 
 	current := g.currentSelectionState()
+	if policy.Policy == consts.DialerSelectionPolicy_Smart && g.smart.Load() == nil {
+		g.smart.Store(g.newSmartGroup(policy.smart))
+	}
 	currentNeedsAliveState := policyNeedsAliveState(current.policy.Policy)
 	newNeedsAliveState := policyNeedsAliveState(policy.Policy)
 
@@ -287,6 +294,9 @@ func (g *DialerGroup) Selection(network SelectionNetwork) (index int, ok bool) {
 func (g *DialerGroup) AutoSelected(network SelectionNetwork) *dialer.Dialer {
 	if g == nil {
 		return nil
+	}
+	if g.IsSmart() {
+		return g.smartMostUsed(network)
 	}
 	firstAlive := func(keys []dialer.HealthKey) *dialer.Dialer {
 		for _, key := range keys {
@@ -412,6 +422,9 @@ func (g *DialerGroup) SetOverride(network SelectionNetwork, index int) (uint64, 
 	if index < 0 || index >= len(g.Dialers) {
 		return 0, fmt.Errorf("selected dialer index is out of range")
 	}
+	if g.SmartDisabled(index) {
+		return 0, fmt.Errorf("smart member is disabled")
+	}
 	return g.mutateSelection(func(sel *dialerSelection) bool {
 		if sel.overrides[slot] == int64(index) {
 			return false
@@ -439,6 +452,9 @@ func (g *DialerGroup) setBoth(indexes bool, index int) (uint64, error) {
 	}
 	if index < 0 || index >= len(g.Dialers) {
 		return 0, fmt.Errorf("selected dialer index is out of range")
+	}
+	if g.SmartDisabled(index) {
+		return 0, fmt.Errorf("smart member is disabled")
 	}
 	return g.mutateSelection(func(sel *dialerSelection) bool {
 		changed := false
@@ -681,6 +697,10 @@ func (g *DialerGroup) Select(networkType *dialer.NetworkType, strictIpVersion bo
 func (g *DialerGroup) SelectWithExclusionResult(networkType *dialer.NetworkType, strictIpVersion bool, excluded *dialer.Dialer) (d *dialer.Dialer, latency time.Duration, selectedNetworkType *dialer.NetworkType, err error) {
 	state := g.currentSelectionState()
 	policy := state.policy
+	if policy.Policy == consts.DialerSelectionPolicy_Smart {
+		d, latency, selectedNetworkType, _, err = g.selectSmart("", networkType, strictIpVersion, excluded, nil, false)
+		return
+	}
 	d, latency, selectedNetworkType, err = g._select(networkType, state, policy, excluded)
 	if !strictIpVersion && errors.Is(err, ErrNoAliveDialer) {
 		// Fallback to another ipversion. Use local copy to avoid modifying the original networkType if it's passed by reference.
@@ -990,7 +1010,7 @@ func groupPublishesOptimisticAlive(policy consts.DialerSelectionPolicy) bool {
 // still-unpublished selection state reports.
 func policyRevalidatesAliveState(policy consts.DialerSelectionPolicy) bool {
 	switch policy {
-	case consts.DialerSelectionPolicy_MinLastLatency,
+	case consts.DialerSelectionPolicy_Smart, consts.DialerSelectionPolicy_MinLastLatency,
 		consts.DialerSelectionPolicy_MinAverage10Latencies,
 		consts.DialerSelectionPolicy_MinMovingAverageLatencies:
 		return true
@@ -1018,7 +1038,7 @@ func (g *DialerGroup) unregisterAliveDialerSets(aliveDialerSets [8]*dialer.Alive
 func policyNeedsAliveState(policy consts.DialerSelectionPolicy) bool {
 	switch policy {
 	case consts.DialerSelectionPolicy_Random,
-		consts.DialerSelectionPolicy_MinLastLatency,
+		consts.DialerSelectionPolicy_Smart, consts.DialerSelectionPolicy_MinLastLatency,
 		consts.DialerSelectionPolicy_MinAverage10Latencies,
 		consts.DialerSelectionPolicy_MinMovingAverageLatencies:
 		return true

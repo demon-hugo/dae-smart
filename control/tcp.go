@@ -316,11 +316,24 @@ func (c *ControlPlane) handleConnWithRoutingResultOwned(
 	// Attempt kernel-side splice via fast_sock/sk_skb before falling back to
 	// the user-space relay. A registered offload session blocks until both
 	// sockets close; any pre-registration failure falls through silently.
-	offloaded, offloadReason, offloadErr := c.tryOffloadTCPRelay(flow.Context(), lRelayConn, rConn, downloadRecord, uploadRecord)
+	var samplingUnavailable, offloaded bool
+	var prefixSentAt time.Time
+	var offloadReason string
+	var offloadErr error
+	if res.SmartTicket != nil && c.core != nil && c.core.tcpSockmapOffloadReady.Load() {
+		offloaded, offloadReason, offloadErr, prefixSentAt, samplingUnavailable = c.trySmartTCPRelayOffload(flow.Context(), lRelayConn, rConn, downloadRecord, uploadRecord)
+	} else if res.SmartTicket != nil && c.core != nil {
+		offloadReason = "offload disabled"
+	} else {
+		offloaded, offloadReason, offloadErr = c.tryOffloadTCPRelay(flow.Context(), lRelayConn, rConn, downloadRecord, uploadRecord)
+	}
+	if (samplingUnavailable || offloaded) && res.SmartTicket != nil {
+		res.SmartTicket.Missing("tcp_offload")
+	}
+
 	if offloadErr != nil {
 		return fmt.Errorf("handleTCP offloaded relay error: %w", offloadErr)
 	}
-	annotateOffload := canResolveTCPRelayOffloadConn(rConn)
 	if !offloaded && offloadReason != "" && c.log.IsLevelEnabled(logrus.DebugLevel) {
 		logOffloadSkipRateLimited(c.log, offloadReason)
 	}
@@ -328,14 +341,42 @@ func (c *ControlPlane) handleConnWithRoutingResultOwned(
 	// Per-flow routing traces are Debug: at Info they dominate CPU/allocs
 	// under high connection rates. Raise log_level to debug to restore them.
 	if c.log.IsLevelEnabled(logrus.DebugLevel) {
-		c.log.WithFields(buildTCPLinkLogFields(res, dialParam, dst, domain, annotateOffload, offloaded, offloadReason)).Debugf("%v <-> %v", RefineSourceToShow(src, dst.Addr()), res.DialTarget)
+		c.log.WithFields(buildTCPLinkLogFields(res, dialParam, dst, domain, canResolveTCPRelayOffloadConn(rConn), offloaded, offloadReason)).Debugf("%v <-> %v", RefineSourceToShow(src, dst.Addr()), res.DialTarget)
 	}
 
 	if offloaded {
 		return nil
 	}
 
+	if !samplingUnavailable {
+		rConn = res.observeTCP(flow.Context(), rConn)
+		if observed, ok := rConn.(*smartTCPConn); ok {
+			defer observed.finish()
+			if !prefixSentAt.IsZero() {
+				observed.observation.sentAt(prefixSentAt)
+			}
+		}
+	}
 	return relayEstablishedTCPFlow(flow, lRelayConn, rConn, c.log, src, dst, downloadRecord, uploadRecord)
+}
+
+// Only a ready sockmap can flush prefixes before installing the observer.
+// Keep closures and captured state off the usual userspace relay path.
+func (c *ControlPlane) trySmartTCPRelayOffload(ctx context.Context, left, right netproxy.Conn, download, upload func(int64)) (bool, string, error, time.Time, bool) {
+	var sent time.Time
+	var received bool
+	ok, reason, err := c.tryOffloadTCPRelay(ctx, left, right, func(n int64) {
+		if n > 0 {
+			received = true
+		}
+		download(n)
+	}, func(n int64) {
+		if n > 0 && sent.IsZero() {
+			sent = time.Now()
+		}
+		upload(n)
+	})
+	return ok, reason, err, sent, received
 }
 
 func closeEstablishedTCPFlow(egress netproxy.Conn, flow *FlowRuntime) {
@@ -391,7 +432,10 @@ func (c *ControlPlane) RouteDialTcp(p *RouteDialParam) (conn netproxy.Conn, err 
 }
 
 func (c *ControlPlane) RouteDialTcpContext(ctx context.Context, p *RouteDialParam) (conn netproxy.Conn, err error) {
-	conn, _, err = c.routeDial(ctx, p.toProxyDialParam())
+	conn, res, err := c.routeDial(ctx, p.toProxyDialParam())
+	if err == nil {
+		conn = res.observeTCP(ctx, conn)
+	}
 	return conn, err
 }
 

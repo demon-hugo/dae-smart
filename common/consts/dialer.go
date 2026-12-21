@@ -22,6 +22,7 @@ const (
 type DialerSelectionPolicy string
 
 const (
+	DialerSelectionPolicy_Smart DialerSelectionPolicy = "smart"
 	// DialerSelectionPolicy_Random selects a dialer randomly.
 	DialerSelectionPolicy_Random DialerSelectionPolicy = "random"
 	// DialerSelectionPolicy_Fixed always selects the first dialer.
@@ -49,7 +50,7 @@ func (p DialerSelectionPolicy) IgnoresDialerHealth() bool {
 // policy's automatic choice at runtime.
 func (p DialerSelectionPolicy) SupportsOverride() bool {
 	switch p {
-	case DialerSelectionPolicy_Random,
+	case DialerSelectionPolicy_Smart, DialerSelectionPolicy_Random,
 		DialerSelectionPolicy_MinLastLatency,
 		DialerSelectionPolicy_MinAverage10Latencies,
 		DialerSelectionPolicy_MinMovingAverageLatencies:

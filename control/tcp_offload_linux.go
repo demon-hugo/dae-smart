@@ -214,11 +214,11 @@ func newTCPRelayOffloadSession(log *logrus.Logger, fastSock, pauseMap, sentMap *
 		rightRecord(int64(drainedN)) // left -> right is upload traffic
 	}
 	drainedN, err = tcpConnDrainKernelQueue(rightTCP, leftTCP)
+	if drainedN > 0 {
+		leftRecord(int64(drainedN)) // Include a partial drain even if the final write failed.
+	}
 	if err != nil {
 		return nil, fmt.Errorf("%w: drain right kernel queue: %v", errTCPRelayOffloadUnavailable, err)
-	}
-	if drainedN > 0 {
-		leftRecord(int64(drainedN)) // right -> left is download traffic
 	}
 
 	leftPending, err := tcpConnHasPendingReadData(leftTCP)

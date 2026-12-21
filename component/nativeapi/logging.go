@@ -114,7 +114,7 @@ var dynamicRouteTemplates = []struct {
 	template string
 	subs     []string
 }{
-	{"/api/v1/groups/", "/api/v1/groups/{group_id}", []string{"config", "selection"}},
+	{"/api/v1/groups/", "/api/v1/groups/{group_id}", []string{"config", "selection", "smart-decisions"}},
 	{"/api/v1/nodes/", "/api/v1/nodes/{node_id}", nil},
 	{"/api/v1/operations/", "/api/v1/operations/{operation_id}", nil},
 	{"/api/v1/providers/", "/api/v1/providers/{provider_id}", nil},

@@ -1,0 +1,233 @@
+# Smart 策略实施与验证
+
+最新测试见[双核 8192 站点尾延迟](smart-tail.md)。前两轮记录了[双核 TCP 拨号和转发](smart-tcp.md)和[多站点轮换及容量压力](smart-rotation.md)。双核环境下先验证了 [BBRv3 与服务出口复用](smart-bbr3-vm.md)，随后复测了[小组开销和高并发吞吐](smart-small.md)。
+
+> 本页记录首版。后续 Linux TCP 复制路径修复和分轮复测见 [Smart splice 验证](smart-splice.md)。源端口复用、选路优化、双栈压力、重载及故障保护见[短连接验证](smart-short-connections.md)。双核环境下的内存复用、端到端复测及 BBRv3 独立实验见[双核对照](smart-two-cpu.md)。
+
+基于 [dae v2.1.3](https://github.com/daeuniverse/dae/releases/tag/v2.1.3) 的开发分支。参见[调用链审查](smart-audit.md)与[设计和完整验收目标](smart-design.md)。仅对照 [Surge 公开手册](https://manual.nssurge.com/policy-groups/smart.html)及[版本说明](https://nssurge.com/support/mac/release-notes)。权重、阈值、6+6 调度、服务清单及归因判断均为独立实现，不保证与 Surge 的内部算法或逐次选择相同。
+
+## 试用与回退
+
+在隔离环境已有的配置中，只更改要试用的出站组。保留现有节点过滤器、DNS、路由和直连规则，先用候选二进制执行 `dae validate -c /path/to/config.dae`。
+
+```dae
+group {
+    Smart {
+        policy: smart
+        smart_priority: "Premium:0.9;Backup:1.3"
+        smart_disabled: "^Maintenance-"
+    }
+}
+```
+
+- 两行 smart_ 字段均可省略。名称按 Go 正则依次匹配，首个命中决定成本乘数，越低越优。禁用优先，可用节点为空时返回选择错误。禁用通过重载生效。临时选定、清除沿用原组覆盖接口，可分 TCP、UDP 或同时操作，覆盖不改写自动租约。回退时恢复原策略并删除这两个字段，再用原版校验。
+- 组详情的 `runtime.smart` 返回聚合计数。按 tcp4、tcp6、udp4、udp6 分别用 response_samples 与 selections 的同后缀值估算首响应覆盖率。用 retrans_samples、mib_samples 分别除以两类 TCP 选择数之和估算重传及首 MiB 覆盖率。分母包含未拨通和未完成的选择，使用同一进程的足够长时间窗口。missing_tcp_offload、missing_retrans_shared_or_opaque、missing_mib_short 和 missing_mib_backpressure 等说明缺测原因。指标不含域名。当前节点为临时覆盖或近 30 分钟的高频选择，单次请求可能走其他出口。
+- 默认状态目录为 `/var/lib/dae/smart`，目录权限 0700，文件 0600。标识使用本地密钥计算 HMAC，快照校验完整性，数值未加密。每分钟与正常退出时保存，异常掉电可能损失最近一分钟。目录不可用或校验失败时仅内存运行，检查 persistence_errors 和日志。不要上传密钥、订阅、快照或真实业务日志。
+
+## 实际调用与设计差异
+
+1. `control/dial.go` 在路由定组后调用 `DialerGroup.SelectSmart`。DNS、只读查询和原策略不创建学习凭证。首选按服务共享，例外按请求网络桶隔离。无域名不按 IP 推断站点。服务关联仅覆盖源码 site.go 明列的 Google、Microsoft、OpenAI 域名。TCP 拨号失败和 UDP 建端失败才允许在预算内换一个不同节点。进入应用写入后不重放，已建立流不因评分改变被主动关闭。
+2. `control/smart_flow.go` 观察用户态 TCP 和可归因 UDP，保留内核卸载。重传仅统计能证明独占的 Linux TCP socket，无法透视的代理封装可能完全缺测。首 MiB 使用下行读取跨过阈值的时刻，包含协议头和同一连接上的复用流量。超过 250 ms 的读取间隙排除。速度按注册域和 TCP 地址族记录，24 小时最小值队列超过 64 项重新预热。备用验证等待后续真实请求，跨出口同慢只能推断站点或共享链路受限。
+3. `control/smart_probe.go` 驱动启动轮和每 5 分钟一轮的检查。小组全测，大组选择最近 30 分钟最常用的 6 个及其余最久未尝试的 6 个。共享同一拨号器时复用 30 秒内的完整轮次，普通组保留原周期。独立实例间不做跨实例探测合并。手动组探测遍历可用成员。UDP DNS 探测不写业务延迟。
+4. `component/outbound/smart` 按组加锁，每次扫描成员并对已知延迟排序取中位数，尚未实现设计中的分片和常数时间命中。跨重载按目录和组名共享引擎及写入者，按稳定身份匹配节点。每组限制 4096 个服务、8192 个节点、4096 条速度记录，64 MiB 限制作用于单份快照，进程总内存可能更高。
+5. 10 秒内至少三个节点和两个服务失败且失败率达到 80% 时冻结对应网络桶，两个桶触发时扩展到全组。错误惩罚不持久化。恢复依赖连续两个 10 秒窗内来自不同节点或服务的成功反馈。小组、纯 IP 或低流量下证据可能不足。未额外发起专用的 30 秒恢复流量。指标提供冻结状态、恢复次数、重试和缺测计数，首版未统计冻结时长。后续版本已增加按网络桶累计的 frozen_ms_tcp4、frozen_ms_tcp6、frozen_ms_udp4、frozen_ms_udp6，包含当前尚未结束的冻结时间，单位为毫秒。逐次探测复用仍未计数。
+
+## 2026-12-17 验证记录
+
+独立 Debian 13 测试 VM，2 核、4 GiB，内核 6.12.122+deb13-amd64，Go 1.27.5 linux/amd64。两组二进制使用相同的上游 eBPF 生成物和构建选项。所有 eBPF 流量试验通过独立的客户端、路由器、后端网络命名空间，代理和服务均为本地合成实例。
+
+| 检查 | 已观察结果 |
+| --- | --- |
+| P0/P1 门槛 | 先通过 outbound、dialer、smart、control、cmd 的定向竞态测试，再加入速度学习 |
+| 最终构建 | `go test ./... -timeout 180s` 和 `go test -race ./... -timeout 240s` 分别 25 个有测试的包通过，含 Go 缓存复用。`go vet ./...` 无诊断 |
+| 配置与状态 | 合法配置通过 validate，非正乘数被拒绝。测试覆盖损坏、权限、符号链接、进程内重载、重排节点、重新打开快照及并发写入 |
+| 确定性故障测试 | 单次慢响应与连续退化、1000 个并发选择、跨域共用、网络桶冻结及恢复、静默迟到、部分写失败、覆盖和取消、短流、回压、24 小时过期、备用更快及两边同慢 |
+| IPv4 实际转发 | 32 个并发请求均沿用节点 4。关闭监听后下一请求经节点 2 完成。已建立连接继续按序收齐 8 字节。34 次唯一交付，0 重复，退出快照中 34 个响应样本 |
+| IPv6 实际转发 | 同样步骤，节点 8 切到节点 5。34 次唯一交付，0 重复，原连接完整，退出快照中 34 个响应样本 |
+
+复现见[隔离基准脚本](../../../scripts/smart-bench/README.md)。故障测试使用 `--fault --family 4` 或 `--fault --family 6`。节点序号从零开始，初选受本地随机密钥影响。
+
+原版二进制 SHA-256 为 `2350e1e1d4e14a1bc72b5aaf1e0020d7b9290946652c0dcd9de8cf5326dd7d58`，候选为 `636dd0bb049e5f2373132b38fd5029ceff37917985fd00803ced9fe34a96ca64`。
+
+## 性能边界
+
+单独执行微基准 `go test ./component/outbound -run '^$' -bench '^BenchmarkSmartGroup$' -benchmem -benchtime=500ms -count=3`。每轮操作包含一次同站点选择和成功反馈。1、12、100 节点的中位数分别为 3.84、7.29、29.50 μs，每次分配约 1848、2728、9362 字节。
+
+一次连续试跑中，原版 IPv4 大流量在 630 次成功后发生 1 次超时。日志未显示该请求到达合成代理，根因未确定。该轮按脚本规则停止，未纳入有效吞吐对比。复测将每种地址族和负载拆成独立命名空间，分别执行 `--nodes 12 --family 4 --workloads small --warmup 1 --seconds 2`，按需替换为 6、large 或 udp。每项只跑一轮，并发 1。原版和候选旧策略均为 min_moving_avg。合成客户端、代理和服务端共享两核，不能据此推断生产网络的稳定损耗。
+
+## 双栈短测数据
+
+复测共 18 项，计入测量窗口的 6567 个请求均交付一次，未见错误、重复交付或缺少代理记录的请求。6 个 Smart 用例退出后均有真实样本，两个大流量用例均有速度基准。完整三组及分位数见[逐项数据](smart-results.csv)。
+
+每格按原版 → Smart 排列。CPU 为每次成功请求的微秒数，RSS 为进程峰值 MiB，吞吐为有效 MiB/s，延迟为毫秒。短请求和 UDP 含 5 ms 请求间隔，吞吐上限受节奏约束。连接延迟仅表示透明接入握手，首响应还包含出站拨号、合成代理和后端往返。
+
+| 负载 | CPU μs | RSS MiB | 吞吐 MiB/s | 连接 p95 | 首响应 p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| IPv4 256 B | 544.2 → 587.7 | 51.0 → 51.7 | 0.038 → 0.038 | 0.143 → 0.138 | 1.611 → 1.582 |
+| IPv4 2 MiB | 1014.7 → 1981.1 | 53.7 → 52.3 | 569.707 → 409.958 | 0.121 → 0.181 | 3.482 → 3.840 |
+| IPv4 UDP | 725.3 → 640.3 | 60.9 → 58.7 | 0.151 → 0.153 | — | 1.556 → 1.487 |
+| IPv6 256 B | 562.2 → 645.4 | 51.2 → 52.9 | 0.038 → 0.037 | 0.140 → 0.133 | 1.712 → 1.577 |
+| IPv6 2 MiB | 1350.0 → 1883.4 | 52.1 → 52.1 | 471.666 → 450.211 | 0.200 → 0.202 | 2.445 → 3.648 |
+| IPv6 UDP | 648.8 → 698.7 | 59.3 → 61.3 | 0.152 → 0.151 | — | 1.516 → 1.528 |
+
+## 判断和剩余验证
+
+2 MiB 场景最值得复查。IPv4 的 Smart 吞吐比原版低 28.0%，每次成功的 CPU 时间高 95.2%。候选旧策略的吞吐也比原版低 16.0%，短测存在明显波动。IPv6 的 Smart 吞吐低 4.5%，每次成功的 CPU 时间高 39.5%。用户态采样包装可能影响依赖具体 TCP 类型的 splice 快速路径，当前对照不能单独确定原因。内核卸载仍在用户态包装前尝试。
+
+现阶段仅建议继续隔离测试。尚未完成设计中的 810 项长时矩阵、持续 24 小时自然流量观察、真实多路复用协议的重传覆盖率验证、生产等价的 DNS 与国内直连逐规则对照。后续已在隔离 VM 上完成双栈故障、站点限速与配置重载试验。未在真实外网断网或生产机器上操作。未发布二进制或替换生产服务。
+
+## 2026-12-20 Smart Decisions 与顺滑选择优化
+
+在 隔离测试机完成以下 Smart 逻辑增量，配置文件 `<隔离配置>` 保持不变（SHA-256 `<配置摘要>`），其 routing 段落与 22 快照及 22 当前配置一致。
+
+- **Smart Decisions 观测**：新增只读端点 `GET /api/v1/groups/{group_id}/smart-decisions`，返回活跃站点各网络桶的当前成员、首响 EWMA、样本数、失败/慢窗计数和确认状态；固定 512 条内存事件环记录 `connection_failure`、`faster_member`、`slow_transfer`、`site_limited`。站点标签与事件只在内存中，不写入快照；`site_limit` 1–500，`event_limit` 1–512，非 Smart 组返回 `422`。
+- **直连 IP 站点身份**：无嗅探域名的连接不再按 `round` 在并列最优节点之间轮询。`control/dial.go` 构造 `ip:<address>` 站点键，引擎按精确目标 IP 做站点记忆（IPv4/IPv6 规范化并去除 IPv4-mapped 与 zone），标签显示目标 IP，TCP 同样参与首 MiB 速度学习；失败与学习只影响该 IP，作为 Surge AS 分组在无 ASN 数据下的保守近似。
+- **慢速切换保持**：首 MiB 备用验证确认退化后把站点例外切到备用节点，10 分钟 `preferUntil` 到期后不再自动回到已知慢节点；正常慢窗或故障切换到第三个成员时立即结束速度试用，避免试用覆盖站点新选择。
+- **站点记录与学习顺序**：速度验证选中的备用节点现在会创建站点记录并记录样本；每个站点达到 8 条节点记录时改为淘汰最久未活动的非首选/非当前记录，不再随机删除。
+
+验证结果（最终二进制 `dae-smart-final`，SHA-256 `c5d6055a6bb04ab3ff4489bfc60c25ff06ec933a16ad21c3b3636fadc1e007d7`）：
+
+- 全仓 `go test ./... -timeout 180s`、`go vet ./...`、`go test -race ./component/outbound/smart ./component/outbound ./component/nativeapi ./cmd` 全部通过。
+- 24 隔离网络真实流量：DNS 在 53/5353 的 TCP/UDP 四组查询均有效；`www.jd.com` 与 `www.bilibili.com` 返回 200 且 uplink 抓到直达目标 IP 的 SYN；`www.gstatic.com/generate_204` 204、`www.youtube.com/generate_204` 204、`api.openai.com/v1/models` 401、`www.cloudflare.com/cdn-cgi/trace` 200；UDP Google STUN IPv4/IPv6 与 Cloudflare IPv4 均 `binding_ok`。直连 `https://1.1.1.1/cdn-cgi/trace` 四次均 200，Smart Decisions 显示同一 `member_id`（`n_f711c2315344`）累计 4 个样本，站点标签为 `1.1.1.1`；Google 服务站点在看板按服务跨域聚合，OpenAI 与 Cloudflare 各自成站。
+- 24 合成端到端：`--speed-check degraded --family 4` 前 6 次固定节点 7 后验证切换到节点 8（9 次交付完整）；`--speed-check limited --family 4` 判定站点限速后第 9 次回到原节点；`--fault --family 4` 与 `--fault --family 6` 均 34 次唯一交付、0 重复且既有连接完整；`--outage` 44 次唯一交付、0 重复、20 个站点共享出口、2 次恢复、空闲 UDP 保持冻结。退出后快照未检出明文域名或 IP。
+- 24 验证后台已停止测试命名空间与进程，最终二进制保留在 `<隔离验证目录>/bin/dae`，初始版本备份为 `<隔离验证目录>/bin/dae.initial`；验证日志为 `<隔离验证目录>/final-validation.log`，合成结果位于 `<证据目录>/out-speed-degraded4`、`<证据目录>/out-speed-limited4`、`<证据目录>/out-fault4`、`<证据目录>/out-fault6`、`<证据目录>/out-outage`。
+
+### 第二轮：评分平滑、速度状态与转发开销
+
+在首轮基础上继续做评分和热路径优化，最终验证二进制 SHA-256 为 `ecd7fde618408199470c4dcddadf8588db14ea8a9b436f8787429e0d029b5401`。
+
+- **抖动惩罚**：节点每个网络桶记录首响偏差 EWMA，评分加 `0.5 × jitter_ms`，损耗曲线相近时偏好稳定线路；抖动仅对真实响应采样，不改变探测、重传和优先级含义。
+- **故障惩罚平滑衰减**：节点全局故障和站点失败惩罚从固定 1 分钟后瞬间清零改为 5 分钟线性衰减；站点失败计数保留窗口同步延长到 5 分钟，硬排除和单次恢复试用仍保持原语义，避免恢复瞬间分数陡跳。
+- **速度状态收口**：已确认退化并固定到备用的速度试用，在站点因慢窗/故障切回原节点或第三节点时立即结束，不再覆盖站点的新选择；补充对应单元测试。
+- **减少内存占用**：Smart Decisions 事件环改为首次切换时才分配；成员 30 分钟使用计数从 `int64 + [2]uint64` 压为 `uint32 + [2]uint32`（每组每成员减少约一半）。
+- **加快转发热路径**：`smartFlow` 增加 `finished`/`sentOnce` 原子快路径，首个响应后 TCP 写和 UDP 收发不再逐包取时钟或争抢流锁；UDP 批量写和端点写路径仅在首次发送前计时；`smartTCPConn.Write` 在首包已记录或响应完成后直接透传底层 `Conn.Write`。
+
+验证结果：
+
+- 全仓 `go test ./... -timeout 180s`、`go vet ./...`、`go test -race`（Smart 相关 outbound/smart/nativeapi/cmd/control 包）通过；24 真实流量与首轮一致（DNS 四组合法、直连 SYN、代理站点 204/401/200、UDP `binding_ok`、IP 1.1.1.1 同一出口 4 样本、OpenAI/Google 服务域聚合）。
+- 24 合成端到端 v5 全部通过：`speed-check degraded` 节点 5→11（9 次交付）、`limited` 第 9 次回到原节点、`fault4/6` 各 34 次唯一交付 0 重复、`outage` 44 次唯一交付 0 重复/20 站点共享/2 次恢复/空闲 UDP 冻结。
+- 24 同机 12 节点、32 并发、4 秒小请求（unique-ports）对照旧版：每次成功 CPU 从约 254.9 μs 降至 240.0 μs，成功请求数从 4828 提高到 5214；UDP 对照每次成功 CPU 从约 247.4 μs 降至 219.6 μs，成功数从 7388 提高到 8169。结果受双核共享调度影响，仅作为真实 VM 趋势参考。
+- 最终二进制保留在 `<隔离验证目录>/bin/dae`，v5 合成结果与日志位于 `<证据目录>/v5-*`，性能对照位于 `<证据目录>/perf2-*`；测试命名空间和 dae 进程已停止，快照复核不含明文域名或 IP。
+
+### 第三轮：重试、速度基线、内存与域名归并
+
+最终验证二进制 SHA-256：`48d622c60565739471f227def370924d85d265e347e38cb9b97a41519106d00b`。
+
+- **两个备用重试**：Smart TCP 与 UDP 拨号在共享预算内最多尝试三个不同候选（两次重试），按失败顺序排除已试节点；只有新候选真正选出后才计入 retries，没有其余候选时保留最后一次拨号错误，不把 `ErrNoAliveDialer` 当根因。普通策略的原有重试语义不变。
+- **速度历史稳健性**：24 小时最快基准的单调队列满 64 项时不再整条清空重新预热，而是替换最慢的旧候选并保留最快基准与最近时间，避免持续变慢时丢失历史基线。
+- **减少每连接分配**：Smart TCP 连接把 `smartFlow` 内嵌到 `smartTCPConn`，每次连接少一次堆分配和对应 GC 对象；UDP 端点保持独立对象不影响普通流量。
+- **补全 Google 国家域名**：按显式国家域名后缀列表归并 Google 服务站点，覆盖更多 `google.<ccTLD>` / `google.com.<ccTLD>`，保持托管平台租户隔离和显式域名表原则。
+
+验证结果：
+
+- 全仓 `go test ./... -timeout 180s`、`go vet ./...`、Smart/Select 相关包 `-race` 全部通过；新增 CPU/内存用例、IP 站点、抖动/故障衰减、速度试用收口、Google 服务域和两组重试测试。
+- 24 真实流量：DNS 53/5353 TCP/UDP 四组合法；京东/Bilibili 200 且 `direct_SYN True`；Gstatic 204、YouTube 204、OpenAI 401、Cloudflare 200；Cloudflare UDP 与 Google IPv6 UDP `binding_ok`（Google IPv4 STUN 本轮偶发超时，前两轮通过）；`1.1.1.1` 4 次均 200；Smart Decisions 显示 Google/OpenAI 服务站点与 Cloudflare 独立站点。
+- 24 合成 v6 全部通过：`speed-check degraded` 2→3、`limited` 11→5→11（9 次交付完整）、`fault4/6` 各 34 次唯一交付 0 重复、`outage` 44 次唯一交付 0 重复/20 站点共享/2 次恢复/空闲 UDP 冻结。
+- 最终二进制已部署在 `<隔离验证目录>/bin/dae`（配置未改动），v6 结果位于 `<证据目录>/v6-*`；测试命名空间与 dae 进程已停止，快照不含明文域名或 IP。
+
+### 配置逻辑与性能优化（2026-12-21）
+
+对 24 的 `<隔离配置>` 做最小化配置优化，保留 22 的完整 routing 逻辑；原文件备份在 `<隔离验证目录>/config.dae.pre-config-opt-20261221`，优化后 SHA-256 为 `<配置摘要>`。
+
+- 增加 `global.check_dns_tcp:"false"`：跳过每个节点每次检查的两次仅记录日志的 TCP DNS advisory 探测，减少探测流量与日志噪声；节点健康判定和 UDP 探测不变。24 启动日志中 `Advisory probe` 从反复出现降为 0。
+- 将 `suffix: googleapis.com` 加入 Google 路由规则，与 Smart 服务的 Google 域名归并一致；保持字型域名例外优先级。
+- 清理规则中的冗余子域和行尾空白，并统一规则格式（无行为变化）。
+- 24 验证：`dae validate` 通过；实际请求确认测试中配置的字体、Google、YouTube、AI 与更新下载域名分流结果保持一致；DNS 53/5353 TCP/UDP 四组、京东/Bilibili 直连 SYN、Gstatic 204、YouTube 204、OpenAI 401、Cloudflare 200 均保持一致；测试进程与命名空间已清理。
+
+### 第四轮：稀疏流量慢窗与切换证据清理
+
+最终验证二进制 SHA-256：`79036b4cc3da7c348cdfdc1f57f57415b6c79dbf187aad4bc7802669a3ee3f41`。
+
+- **稀疏站点退化累计**：站点慢响应不再要求严格连续 3 个 10 秒窗口；窗口变化时若距上次慢样本不超过 5 分钟则继续累计，超过则清零。低流量站点即使每 30–60 秒只有一个请求，3 次慢响应后也能在分数差距满足条件时切换；同一 10 秒窗内仍只计一次，快速响应清零，单个慢响应不会触发切换。
+- **切换清理慢证据**：硬切换、软切换和速度验证切换站点时同步清零 `Slow` 与临时 `slowAt`，避免旧节点的慢样本影响新节点。
+- **验证**：全仓 `go test ./...`、`go vet ./...`、Smart/Select 相关 `-race` 通过；新增稀疏慢窗和切换重置单测。隔离环境真实流量 DNS 四组、直连 SYN、Gstatic 204、YouTube 204、OpenAI 401、Cloudflare 200、UDP Google IPv4/IPv6 与 Cloudflare `binding_ok` 均通过；启动日志 `Advisory probe` 为 0。
+- 24 合成 v7 全部通过：`speed-check degraded` 9→8、`limited` 1→7→1、`fault4/6` 各 34 次唯一交付 0 重复、`outage` 44 次唯一交付 0 重复/20 站点共享/2 次恢复/空闲 UDP 冻结。
+- 最终二进制部署于 `<隔离验证目录>/bin/dae`，配置沿用上一轮优化版（SHA-256 `<配置摘要>`）；v7 结果与日志位于 `<证据目录>/v7-*`；测试命名空间、dae 进程、测试脚本与临时 SSH 密钥已清理，快照不含明文域名或 IP。
+
+### 第五至九轮：热路径减锁、分配优化与可靠性惩罚
+
+最终验证二进制 SHA-256：`1d1b193eb8e7ef97aa7607f09875c56fcf0cbfe12f580abfb75c1e76e8a52a3d`。
+
+- **第五轮 · 无锁统计**：`Ticket.Missing` 与 `Ticket.Retry` 原先每条短连接关闭时都要争抢引擎互斥锁，改为固定索引的原子计数；`Stats` 汇总时读取原子值。连接完成和缺测上报不再占用组引擎锁。
+- **第六轮 · 原子使用计数**：成员的 30 分钟探测使用统计由 `Mutex + 24B/槽` 改为 `atomic.Uint64` 打包（32 位分钟 + 16 位 TCP/UDP 计数，8B/槽，240B/成员），选择热路径移除逐成员加锁并减少约三分之一成员计数内存。
+- **第七轮 · 错峰探测**：8 个 Smart 组启动首轮仍立即执行，之后各组的 5 分钟周期按组序号均匀错开相位（37.5 秒间隔），避免每 5 分钟同时触发全部组探测；补充相位单测。
+- **第八轮 · 选路零多余拷贝**：`SelectSmart` 复用租约和首选常规路径直接返回调用方只读的 `NetworkType`，不再在每次选路复制并逃逸一个 `NetworkType`。微基准从 `176 B/op、2 allocs/op` 降到 `128 B/op、1 allocs/op`，1/12/100 节点约 654/637/689 ns/op（此前约 722–845 ns）。
+- **第九轮 · 单次硬失败温和降权**：硬拨号失败在站点记录之外给节点增加 200 ms 的跨站点 flake 惩罚（最多 1000 ms，5 分钟线性衰减，冻结期间不计入），多站点故障仍沿用原 `Failure` 门控；避免一次坏连接完全不影响其他站点选择，同时不把单站点偶发失败升级为全局判定。
+
+24 最终验证（二进制 v8，配置 `<配置摘要>`）：
+
+- 全仓 `go test ./... -timeout 180s`、`go vet ./...`、Smart/Select 相关 `-race` 全部通过。
+- 真实流量：DNS 53/5353 TCP/UDP 四组、京东/Bilibili 直连 SYN、Gstatic/YouTube 204、OpenAI 401、UDP Google IPv4/IPv6 与 Cloudflare `binding_ok` 均通过；个别外网请求（Cloudflare/YouTube）在多次运行中有一次超时，重试通过；启动日志 `Advisory probe` 为 0。
+- 合成 v8：`speed-check degraded` 11→10、`limited` 2→11→2、`fault4/6` 各 34 次唯一交付 0 重复、`outage` 44 次唯一交付 0 重复/20 站点共享/2 次恢复/空闲 UDP 冻结。
+- 24 两轮交替顺序合成对照（12 节点、4 秒、unique-ports、两轮均值；仅作双核共享 VM 趋势）：
+
+| 负载 | 版本 | CPU μs/成功 | 成功数 | 首响 p95 ms |
+| --- | --- | ---: | ---: | ---: |
+| 小请求 32 并发 | 原版 dae v2.1.3 | 240.6 | 5135 | 19.5 |
+| 小请求 32 并发 | 初始 Smart | 259.6 | 4764 | 20.0 |
+| 小请求 32 并发 | v7 | 234.9 | 5205 | 19.4 |
+| 小请求 32 并发 | v8（最终） | 211.2 | 5722 | 18.7 |
+| 2 MiB 单并发 | 原版 dae v2.1.3 | 1029.9 | 645 | 3.11 |
+| 2 MiB 单并发 | 初始 Smart | 937.5 | 724 | 2.69 |
+| 2 MiB 单并发 | v7 | 858.4 | 779 | 3.04 |
+| 2 MiB 单并发 | v8（最终） | 883.3 | 715 | 3.18 |
+
+结论：小请求路径最终版相对原版平均降低约 12% 每成功 CPU、成功数提高约 11%，相对初始 Smart CPU 降低约 19%；2 MiB 路径相比原版 CPU 降低约 14%，与 v7 的差异处于共享 VM 调度噪声范围；RSS 在 59–65 MiB 波动，未观察到稳定的 RSS 显著下降。配置优化保持 `check_dns_tcp:false`、Google `googleapis.com` 归并、字体例外前置和冗余规则清理。v8 证据位于 `<证据目录>/v8-*`、`<证据目录>/cmp-*`、`<证据目录>/cmp2-*`；24 测试环境与临时密钥已清理。
+
+### 第十至十九轮（Round 10–19）：热路径、内存与选择缓存继续优化
+
+最终验证二进制 `dae-smart-v19`，SHA-256 `d7703105de9098b9bb5048c5b79a8ce091f43345f279d3fdeeb2144f80421f95`；24 配置保持优化版 `<配置摘要>`。
+
+- **第十轮 · UDP 时间戳合并与 NAT 超时原子化**：`WriteTo` 共享一次墙钟采样服务 TTL 刷新、静默重建检查、写截止时间 arm 和 Smart 首发送时间；watcher 的收包路径（读循环和 push driver）与批量写 `flush` 也各只取一次时间；`NatTimeout` 改为 `atomic.Int64`，避免每包读锁。`lastSendNano` 仍使用写入后时间以保持静默重建语义。
+- **第十一轮 · 探测错峰收窄到共享 dialer 合并窗口内**：周期探测由 5 分钟均匀全域错开改为 24 秒错峰窗口（`smartProbeStaggerWindow=24s`，小于共享 dialer 30 秒合并窗口），后续轮仍保持准确 5 分钟节奏，减少共享节点重复探测；补充相位跨度断言。
+- **第十二轮 · TCP 重传采样状态内联**：Linux 上直接暴露的 `*net.TCPConn` 初始/结束 `tcp_info` 重传计数由闭包改为 `smartTCPConn` 内联字段，移除每连接采样闭包；保留 `finishOnce` 单次收尾和测试 hook。
+- **第十三轮 · Smart UDP 端点合并分配**：`smartUdpEndpoint{endpoint UdpEndpoint; flow smartFlow}` 用一次堆分配同时容纳端点和观察流，非 Smart 端点不分配流；`TestSmartUdpEndpointSingleAllocation` 断言为 1 次分配。此前直接把 `smartFlow` 嵌入 `UdpEndpoint` 会超过内存布局上限，因此保留端点内 `*smartFlow` 指针并采用合并分配。
+- **第十四轮 · TCP 首 MiB 无锁快路径与静默定时器复用**：首响应仍在流锁内完成，此后 `firstByteNano/lastReadNano/downloaded` 采用原子字段与 CAS 更新，背压/首 MiB 终结只允许一个胜者；静默截止队列空闲后保留 timer 并在下一批连接 `Reset` 复用，避免每个短连接 burst 重新分配 timer。新增并发 download、关闭后终止记录测试。
+- **第十五轮 · Smart 选择缓存快速哈希**：进程内瞬时 `lookupSet` 的 128 位键由两次 keyed `maphash` 生成，替代每次选路一次的 HMAC-SHA256；持久化节点/站点/速度 ID 与快照签名仍使用引擎 HMAC 密钥，快照不包含明文域名或 IP；lookup 条目 digest 从 32B 降至 16B。
+- **第十六轮 · UDP 初始回复 peer 环懒分配**：`pendingReplyPeers` 从 `UdpEndpoint` 内嵌数组改为 `atomic.Pointer` 懒分配状态，首次写入仅对需要初始回复保护的直连端点分配，proxy-backed 端点跳过记录；首个回复到达后释放状态。`UdpEndpoint` 大小从 1240B 降至 **968B**（相对原版 1320B 降低 27%），新增懒分配/释放测试。
+- **第十七轮 · UDP conn-state tuple 稳态无锁无分配**：`TrackUdpConnStateTuplePair` 先原子读取当前 pair，匹配时直接返回，不再每包加锁、构造两个 `bpfTuplesKey` 或分配快照；pair 变化时才进入互斥区更新 pin/release。新增稳态 `AllocsPerRun=0` 回归测试。
+- **第十八轮 · 引擎热统计字段化与 Preview 去重哈希**：选路、首响应和 lease 命中改为引擎锁内固定字段计数，`Stats()` 合并输出，避免每次连接多次 string map 写入/哈希；`Preview` 对每个候选只计算一次节点 ID。
+- **第十九轮 · 首读时钟省略与收尾健壮性**：TCP `Read`、`relaySmartTCP` 和 splice 路径在尚无首字节时不采样读前时钟；`smartTCPConn.finish` 兼容 nil observation，避免无观察者连接关闭时空指针 panic，新增回归测试。
+
+验证结果（v19）：
+
+- 全仓 `go test ./... -timeout 180s`、`go vet ./...`、Smart/Select/UDP 相关 `-race` 全部通过。
+- 微基准 `BenchmarkSmartGroup/12` 三次为 524.4/506.9/462.8 ns/op（中位约 506.9，112 B/1 alloc；改动前同机单次约 798 ns，v8 文档中位约 637 ns）；`BenchmarkSmartFlowParallel` 约 421–427 ns/op、208 B/2 alloc。
+- 24 真实流量：DNS 53/5353 的 TCP/UDP 四组均有效；`www.bilibili.com` / `www.jd.com` 200 且 `direct_SYN True`；Gstatic/YouTube 204、OpenAI 401、Cloudflare 200；`https://1.1.1.1/cdn-cgi/trace` 四次 200；UDP Google IPv4/IPv6 与 Cloudflare 均 `binding_ok`；启动日志 `Advisory probe` 为 0。
+- 24 合成 v19 全部通过：`speed-check degraded` 节点 11→4（9 次交付完整）；`limited` 节点 2→10→2（9 次交付）；`fault4` 初始 4→备用 6，`fault6` 初始 10→备用 6，均 34 次唯一交付/0 重复/既有连接完整；`outage` 44 次唯一交付、0 重复、20 站点共享出口、2 次恢复、空闲 UDP 冻结、TCP 冻结约 6.99s。
+- 24 三轮轮转对照（12 节点、4 秒、每版本/负载 3 个样本，括号为均值/中位；共享双核 VM 噪声较大）：
+
+| 负载 | 版本 | CPU μs/成功 | 成功数 | 首响 p95 ms | RSS 峰值 MiB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 小请求 32 并发 | 原版 dae v2.1.3 | 225.7 / 229.7 | 7260 | 18.86 | 60.4 |
+| 小请求 32 并发 | 初始 Smart | 208.7 / 200.0 | 7606 | 18.83 | 59.2 |
+| 小请求 32 并发 | v8 | 227.4 / 222.5 | 7143 | 19.54 | 62.1 |
+| 小请求 32 并发 | v19（最终） | 220.5 / 228.0 | 7315 | 19.00 | 60.0 |
+| 2 MiB 单并发 | 原版 dae v2.1.3 | 942.7 / 910.5 | 928 | 2.97 | 56.4 |
+| 2 MiB 单并发 | 初始 Smart | 999.2 / 978.3 | 888 | 3.05 | 54.2 |
+| 2 MiB 单并发 | v8 | 924.2 / 983.9 | 954 | 3.37 | 56.1 |
+| 2 MiB 单并发 | v19（最终） | 938.5 / 924.5 | 934 | 3.31 | 55.5 |
+| UDP 单并发 | 原版 dae v2.1.3 | 508.2 / 515.5 | 629 | 1.51 | 72.3 |
+| UDP 单并发 | 初始 Smart | 467.7 / 493.9 | 633 | 1.46 | 70.8 |
+| UDP 单并发 | v8 | 420.0 / 456.8 | 638 | 1.46 | 73.7 |
+| UDP 单并发 | v19（最终） | 479.5 / 488.8 | 631 | 1.51 | 71.9 |
+
+结论：v19 相比 v8 的 RSS 均值在 small/large/UDP 上分别约降低 3.3%/1.6%/2.5%，小请求 CPU/成功均值与 p95 略优，选择与观察热路径的微基准、端点内存占用、UDP tuple 跟踪分配和 Smart UDP 单次分配均有明确结构性收益；端到端吞吐受共享双核 VM 调度影响仍在噪声带内（同版本三轮 CPU 可相差约 20%，复测 v19 UDP 曾测得 392.9μs 对 v8 502.1μs），不据此推断生产网络的稳定吞吐差异。最终 v19 证据位于 `<证据目录>/v19-*`、`<证据目录>/cmp12-*`；最终二进制已部署于 `<隔离验证目录>/bin/dae`，配置原文件备份在 `<隔离验证目录>/config.dae.pre-config-opt-20261221`。
+
+### 第二十至二十四轮（Round 20–24）：Smart 选路性能与逻辑收口
+
+最终验证二进制 `dae-smart-v25`（本轮聚合版本），SHA-256 `63620710b5c5d0d5ee8368126bde7c10760f8929eef9ce2a3bb004d9c9950efb`；24 配置保持 `<配置摘要>`。CPU profile 显示此前 100 节点/大量新站点场景中 `crypto/sha256.Sum256` 及 SHA-NI 占约 42.6% 采样，是选路最大热点。
+
+- **第二十轮 · 新站点 tie-break 快速哈希**：`PickWithScope` 在新站点接近最优候选排名时改用引擎 keyed `maphash.Bytes` 64-bit 排名，替代每个候选一次 `sha256.Sum256(siteID||nodeID)`；持久化节点/站点/速度 HMAC 身份不变，更新排名契约测试。保留 keyed 确定性、均匀分布与无明文；首次新站点候选选择可能与旧 SHA 排名不同，已有站点记录/例外/持久化状态不受影响。
+- **第二十一轮 · 域名解析与 lookup 缓存热路径**：`Site()` 对普通 ASCII 小写域名走快速校验路径，跳过 IDNA 二次处理；仅在字符串形似 IP 时调用 `net.ParseIP`，消除普通域名每次新站点解析的 `netip.parseIPv4Fields` 分配。lookup 条目记录 speed 源地址，`siteIDs` 按当前网络桶惰性计算 speed key，UDP 与新站点不再预计算两个无用 HMAC/十六进制 ID（`speedSource` 保存注册域或规范化 IP）。
+- **第二十二轮 · 评分时间差守卫**：`node.score` 仅在 site `Fails`、node `Failure`、`flake` 非零时计算 `now.Sub(...)` 和衰减惩罚；健康节点的零惩罚路径不再执行 3 次时间差计算；`average.fresh` 合并为一次 `now.Sub` 比较，保持新鲜窗口语义。
+- **第二十三轮 · 探针快照缓存**：新增 `Dialer.AliveAndProbeRef` 一次解析 alive 与不可变 probe 快照指针；`smartMember` 按 8 个 collection index 缓存已处理快照指针，探针未变化时跳过 `SnapshotLastProbe` 复制与时间戳检查；alive 与探针读取合并为一次 collection 查找。
+- **第二十四轮 · 故障恢复窗口固定集合**：`recovery` 的节点/站点 map 改为最多 2 个身份的固定 `identitySet2`，保留“连续两个 10 秒窗内不同节点或服务成功”的恢复语义，消除冻结期间每窗口 map 分配与大组故障下的无界增长。
+
+验证结果（v25）：
+
+- 全仓 `go test ./... -timeout 180s`、`go vet ./...`、Smart/Select/UDP 相关 `-race` 全部通过。
+- 微基准：`BenchmarkSmartSelectionLatency`（100 节点、8192 站点轮转）从约 **26,775 ns/op、662 B/op、10 allocs/op** 降至 **9,971 / 12,486 ns/op、478–480 B/op、7 allocs/op**（约 2.4× 延迟改善、分配减少 30%）；`BenchmarkSmartGroup/12` 约 496–578 ns/op、112 B/op、1 alloc/op；`BenchmarkSmartRotation/nodes100/sites8192` 约 12.4 µs/op、7 alloc/op。
+- 24 真实流量：DNS 53/5353 TCP/UDP 四组、Bilibili/京东直连 `direct_SYN True`、YouTube 204、OpenAI 401、Cloudflare 200、`1.1.1.1` 四次 200、Google IPv4/IPv6 与 Cloudflare UDP `binding_ok` 均通过；Gstatic 本次首轮偶发外网超时（历史同类波动）；启动日志 `Advisory probe` 为 0。
+- 24 合成 v25 全部通过：`speed-check degraded` 节点 6→7、`limited` 6→4→6（9 次交付完整）；`fault4` 7→4、`fault6` 0→3，均 34 次唯一交付/0 重复/既有连接完整；`outage` 44 次唯一交付、0 重复、20 站点共享、2 次恢复、空闲 UDP 冻结、TCP 冻结约 6.99s。
+- v25 证据位于 `<证据目录>/v25-*`；最终二进制已部署于 `<隔离验证目录>/bin/dae`。

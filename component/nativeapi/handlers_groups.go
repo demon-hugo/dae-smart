@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
@@ -100,9 +101,53 @@ func (s *Server) handleGroup(w http.ResponseWriter, r *http.Request) {
 			writeMethodNotAllowed(w, requestID, "PUT, DELETE")
 		}
 
+	case "smart-decisions":
+		s.handleGroupSmartDecisions(w, r, groupID)
+
 	default:
 		writeError(w, requestID, http.StatusNotFound, codeResourceNotFound, "resource not found")
 	}
+}
+
+func (s *Server) handleGroupSmartDecisions(w http.ResponseWriter, r *http.Request, groupID string) {
+	requestID := requestIDFromContext(r.Context())
+	if !isReadMethod(r.Method) {
+		writeMethodNotAllowed(w, requestID, "GET, HEAD")
+		return
+	}
+	provider, ok := s.groups.(GroupSmartDecisionsProvider)
+	if !ok {
+		writeError(w, requestID, http.StatusNotFound, codeCapabilityNotSupported, "smart decisions are not supported by this engine")
+		return
+	}
+	query := r.URL.Query()
+	siteLimit, ok := parseBoundedPositiveInt(query.Get("site_limit"), SmartDecisionsDefaultSiteLimit)
+	if !ok || siteLimit > SmartDecisionsMaxSiteLimit {
+		writeError(w, requestID, http.StatusBadRequest, codeInvalidRequest,
+			"site_limit must be an integer in 1.."+strconv.Itoa(SmartDecisionsMaxSiteLimit))
+		return
+	}
+	eventLimit, ok := parseBoundedPositiveInt(query.Get("event_limit"), SmartDecisionsDefaultEventLimit)
+	if !ok || eventLimit > SmartDecisionsMaxEventLimit {
+		writeError(w, requestID, http.StatusBadRequest, codeInvalidRequest,
+			"event_limit must be an integer in 1.."+strconv.Itoa(SmartDecisionsMaxEventLimit))
+		return
+	}
+	decisions, err := provider.GetGroupSmartDecisions(r.Context(), groupID, siteLimit, eventLimit)
+	if err != nil {
+		s.writeProviderFailure(w, requestID, err)
+		return
+	}
+	if decisions == nil {
+		decisions = &SmartDecisions{}
+	}
+	if decisions.Sites == nil {
+		decisions.Sites = []SmartDecisionSite{}
+	}
+	if decisions.Events == nil {
+		decisions.Events = []SmartDecisionEvent{}
+	}
+	writeJSON(w, http.StatusOK, decisions)
 }
 
 func (s *Server) handlePatchGroupConfig(w http.ResponseWriter, r *http.Request, groupID string) {
@@ -233,7 +278,7 @@ func (s *Server) handleDeleteSelection(w http.ResponseWriter, r *http.Request, g
 	writeJSON(w, http.StatusOK, cleared)
 }
 
-// parseGroupSubresource splits /api/v1/groups/{id}[/{config|selection}].
+// parseGroupSubresource splits /api/v1/groups/{id}[/{config|selection|smart-decisions}].
 func parseGroupSubresource(path string) (groupID, sub string, ok bool) {
 	rest := strings.TrimPrefix(path, "/api/v1/groups/")
 	if rest == "" || rest == path {

@@ -18,6 +18,7 @@ import (
 	"github.com/daeuniverse/dae/common/errors"
 	ob "github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
+	"github.com/daeuniverse/dae/component/outbound/smart"
 	"github.com/daeuniverse/dae/component/sniffing"
 	"github.com/daeuniverse/outbound/pool"
 	dnsmessage "github.com/miekg/dns"
@@ -197,6 +198,7 @@ func (c *ControlPlane) allowConnectionErrorLog(now time.Time) bool {
 }
 
 type DialOption struct {
+	SmartTicket   *smart.Ticket
 	Target        string
 	Dialer        *dialer.Dialer
 	Outbound      *ob.DialerGroup
@@ -629,6 +631,7 @@ func (c *ControlPlane) handlePktOwned(data []byte, src, realDst netip.AddrPort, 
 	var domain string
 	var ueKey UdpEndpointKey
 	var excludedDialer *dialer.Dialer
+	var excludedDialers []*dialer.Dialer
 	// Held from a stale-endpoint rebuild until the replacement tracks the
 	// flow (#1137).
 	var rebuildPin func()
@@ -803,6 +806,14 @@ func (c *ControlPlane) handlePktOwned(data []byte, src, realDst netip.AddrPort, 
 					// Transient write failure: drop the datagram, keep the session.
 					return nil
 				}
+				if ue != nil && ue.Outbound != nil && ue.Outbound.IsSmart() {
+					pin := takeUdpEndpointRebuildPin(err)
+					if pin != nil {
+						pin()
+					}
+					_ = DefaultUdpEndpointPool.Remove(ueKey, ue)
+					return nil
+				}
 				rebuildPin = chainUdpConnStatePins(rebuildPin, takeUdpEndpointRebuildPin(err))
 				if c.log.IsLevelEnabled(logrus.DebugLevel) {
 					c.log.WithFields(logrus.Fields{
@@ -822,6 +833,7 @@ func (c *ControlPlane) handlePktOwned(data []byte, src, realDst netip.AddrPort, 
 						lifecycle.reportUnavailable(fmt.Errorf("udp endpoint write failed: %w", err))
 					}
 					excludedDialer = ue.Dialer
+					excludedDialers = append(excludedDialers, ue.Dialer)
 				}
 				_ = DefaultUdpEndpointPool.Remove(ueKey, ue)
 				ue = nil
@@ -1098,17 +1110,18 @@ getNew:
 			},
 			GetDialOption: func(ctx context.Context) (option *DialOption, err error) {
 				dialParam := &proxyDialParam{
-					Outbound:    consts.OutboundIndex(routingResult.Outbound),
-					Must:        routingResult.Must != 0,
-					Domain:      domain,
-					Mac:         routingResult.Mac,
-					Dscp:        routingResult.Dscp,
-					ProcessName: routingResult.Pname,
-					Src:         realSrc,
-					Dest:        realDst,
-					Mark:        routingResult.Mark,
-					Network:     "udp",
-					Excluded:    excludedDialer,
+					Outbound:     consts.OutboundIndex(routingResult.Outbound),
+					Must:         routingResult.Must != 0,
+					Domain:       domain,
+					Mac:          routingResult.Mac,
+					Dscp:         routingResult.Dscp,
+					ProcessName:  routingResult.Pname,
+					Src:          realSrc,
+					Dest:         realDst,
+					Mark:         routingResult.Mark,
+					Network:      "udp",
+					Excluded:     excludedDialer,
+					ExcludedList: excludedDialers,
 				}
 
 				res, err := c.chooseProxyDialer(dialParam)
@@ -1148,6 +1161,7 @@ getNew:
 				option = &DialOption{
 					// Keep fixed-IP target even if chooseProxyDialer selected a domain target.
 					Target:        dialTarget,
+					SmartTicket:   res.SmartTicket,
 					Dialer:        res.Dialer,
 					Outbound:      res.Outbound,
 					Network:       res.Network,
@@ -1156,6 +1170,10 @@ getNew:
 					IsDialIp:      res.IsDialIp,
 					Excluded:      excludedDialer,
 					NowNano:       nowNano,
+				}
+				if res.SmartTicket != nil {
+					excludedDialer = res.Dialer
+					excludedDialers = append(excludedDialers, res.Dialer)
 				}
 				option.Binding = newUdpFlowBinding(c.PolicyEpoch(), res.OutboundIndex, res.Mark, res.Must, option)
 				return option, nil
@@ -1180,6 +1198,7 @@ getNew:
 	if !isNew && !c.checkUdpEndpointHealth(ue, false) {
 		// Exclude the dead dialer to force selection of a different one on retry.
 		excludedDialer = ue.Dialer
+		excludedDialers = append(excludedDialers, ue.Dialer)
 		retry++
 		goto getNew
 	}
@@ -1207,6 +1226,14 @@ getNew:
 				packetIndex++
 				continue
 			}
+			if ue != nil && ue.Outbound != nil && ue.Outbound.IsSmart() {
+				pin := takeUdpEndpointRebuildPin(err)
+				if pin != nil {
+					pin()
+				}
+				_ = DefaultUdpEndpointPool.Remove(ueKey, ue)
+				return nil
+			}
 			rebuildPin = chainUdpConnStatePins(rebuildPin, takeUdpEndpointRebuildPin(err))
 			if c.log.IsLevelEnabled(logrus.DebugLevel) {
 				c.log.WithFields(logrus.Fields{
@@ -1232,6 +1259,7 @@ getNew:
 			// For normal closures, we still remove the endpoint but don't penalize the dialer.
 			if c.shouldPenalizeUdpEndpointWriteError(err) {
 				excludedDialer = ue.Dialer
+				excludedDialers = append(excludedDialers, ue.Dialer)
 			}
 			_ = DefaultUdpEndpointPool.Remove(ueKey, ue)
 			retry++

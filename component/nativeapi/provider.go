@@ -36,6 +36,11 @@ const (
 	MaxMemoryHistoryPoints        = 180
 	DefaultMemoryHistoryWindow    = 3600
 	DefaultMemoryHistoryPoints    = 180
+
+	SmartDecisionsDefaultSiteLimit  = 100
+	SmartDecisionsMaxSiteLimit      = 500
+	SmartDecisionsDefaultEventLimit = 100
+	SmartDecisionsMaxEventLimit     = 512
 )
 
 // OperationRetention is OperationRetentionSeconds as a duration.
@@ -58,6 +63,12 @@ type GroupProvider interface {
 
 type GroupConfigPatchCapabilities interface {
 	GroupConfigPatchAvailable() bool
+}
+
+// GroupSmartDecisionsProvider serves in-memory Smart site choices and recent
+// switch events. It is optional so engines without Smart omit the capability.
+type GroupSmartDecisionsProvider interface {
+	GetGroupSmartDecisions(ctx context.Context, groupID string, siteLimit, eventLimit int) (*SmartDecisions, error)
 }
 
 // OperationProvider starts and reports asynchronous control operations.

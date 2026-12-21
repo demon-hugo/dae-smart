@@ -1,0 +1,601 @@
+{
+  "routing": [
+    {
+      "policy": "min_moving_avg",
+      "family": "4",
+      "held_completed": true,
+      "stages": [
+        {
+          "stage": "before",
+          "dns": "198.18.0.2",
+          "direct": true,
+          "node": 3
+        },
+        {
+          "stage": "after",
+          "dns": "198.18.0.2",
+          "direct": true,
+          "node": 3
+        }
+      ],
+      "variant": "baseline"
+    },
+    {
+      "policy": "min_moving_avg",
+      "family": "4",
+      "held_completed": true,
+      "stages": [
+        {
+          "stage": "before",
+          "dns": "198.18.0.2",
+          "direct": true,
+          "node": 7
+        },
+        {
+          "stage": "after",
+          "dns": "198.18.0.2",
+          "direct": true,
+          "node": 7
+        }
+      ],
+      "variant": "candidate-old"
+    },
+    {
+      "policy": "smart",
+      "family": "4",
+      "held_completed": true,
+      "stages": [
+        {
+          "stage": "before",
+          "dns": "198.18.0.2",
+          "direct": true,
+          "node": 9
+        },
+        {
+          "stage": "after",
+          "dns": "198.18.0.2",
+          "direct": true,
+          "node": 9
+        }
+      ],
+      "variant": "candidate-smart",
+      "learning": {
+        "sites": 1,
+        "speed_keys": 0,
+        "real_samples": 2
+      }
+    },
+    {
+      "policy": "min_moving_avg",
+      "family": "6",
+      "held_completed": true,
+      "stages": [
+        {
+          "stage": "before",
+          "dns": "fd00:201::2",
+          "direct": true,
+          "node": 2
+        },
+        {
+          "stage": "after",
+          "dns": "fd00:201::2",
+          "direct": true,
+          "node": 11
+        }
+      ],
+      "variant": "baseline"
+    },
+    {
+      "policy": "min_moving_avg",
+      "family": "6",
+      "held_completed": true,
+      "stages": [
+        {
+          "stage": "before",
+          "dns": "fd00:201::2",
+          "direct": true,
+          "node": 2
+        },
+        {
+          "stage": "after",
+          "dns": "fd00:201::2",
+          "direct": true,
+          "node": 2
+        }
+      ],
+      "variant": "candidate-old"
+    },
+    {
+      "policy": "smart",
+      "family": "6",
+      "held_completed": true,
+      "stages": [
+        {
+          "stage": "before",
+          "dns": "fd00:201::2",
+          "direct": true,
+          "node": 9
+        },
+        {
+          "stage": "after",
+          "dns": "fd00:201::2",
+          "direct": true,
+          "node": 9
+        }
+      ],
+      "variant": "candidate-smart",
+      "learning": {
+        "sites": 1,
+        "speed_keys": 0,
+        "real_samples": 2
+      }
+    }
+  ],
+  "speed": [
+    {
+      "mode": "degraded",
+      "nodes": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        4,
+        4,
+        4
+      ],
+      "transfer_ms": [
+        101.9,
+        100.9,
+        102.8,
+        852.6,
+        853.7,
+        852.9,
+        102.0,
+        103.1,
+        102.1
+      ],
+      "deliveries": 9,
+      "variant": "degraded",
+      "family": "4",
+      "learning": {
+        "sites": 1,
+        "speed_keys": 1,
+        "real_samples": 9
+      }
+    },
+    {
+      "mode": "limited",
+      "nodes": [
+        7,
+        7,
+        7,
+        7,
+        7,
+        7,
+        11,
+        11,
+        7
+      ],
+      "transfer_ms": [
+        103.2,
+        102.5,
+        103.5,
+        852.6,
+        853.9,
+        854.7,
+        854.4,
+        854.8,
+        854.2
+      ],
+      "deliveries": 9,
+      "variant": "limited",
+      "family": "4",
+      "learning": {
+        "sites": 1,
+        "speed_keys": 1,
+        "real_samples": 9
+      }
+    },
+    {
+      "mode": "degraded",
+      "nodes": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        8,
+        8,
+        8
+      ],
+      "transfer_ms": [
+        103.6,
+        103.5,
+        103.5,
+        852.5,
+        853.0,
+        852.2,
+        103.5,
+        102.6,
+        101.7
+      ],
+      "deliveries": 9,
+      "variant": "degraded",
+      "family": "6",
+      "learning": {
+        "sites": 1,
+        "speed_keys": 1,
+        "real_samples": 9
+      }
+    },
+    {
+      "mode": "limited",
+      "nodes": [
+        10,
+        10,
+        10,
+        10,
+        10,
+        10,
+        1,
+        1,
+        10
+      ],
+      "transfer_ms": [
+        103.4,
+        102.8,
+        102.6,
+        854.4,
+        853.9,
+        854.1,
+        853.2,
+        854.0,
+        854.3
+      ],
+      "deliveries": 9,
+      "variant": "limited",
+      "family": "6",
+      "learning": {
+        "sites": 1,
+        "speed_keys": 1,
+        "real_samples": 9
+      }
+    }
+  ],
+  "time_wait": {
+    "syn03-baseline": {
+      "controls": {},
+      "logged_connect_timeouts": 1,
+      "ports": 2434,
+      "repeated_ports": 1,
+      "timeout_ports": [
+        {
+          "port": 41732,
+          "distinct_syn": 2,
+          "unanswered_syn_counts": [
+            3
+          ],
+          "time_wait": true
+        }
+      ]
+    },
+    "syn03-candidate-smart": {
+      "controls": {},
+      "logged_connect_timeouts": 2,
+      "ports": 1746,
+      "repeated_ports": 2,
+      "timeout_ports": [
+        {
+          "port": 41744,
+          "distinct_syn": 2,
+          "unanswered_syn_counts": [
+            3
+          ],
+          "time_wait": true
+        },
+        {
+          "port": 41808,
+          "distinct_syn": 2,
+          "unanswered_syn_counts": [
+            3
+          ],
+          "time_wait": true
+        }
+      ]
+    },
+    "pair4-baseline": {
+      "controls": {
+        "initial": {
+          "ok": 4
+        },
+        "reuse": {
+          "connect_timeout": 4
+        },
+        "fresh": {
+          "ok": 4
+        }
+      },
+      "logged_connect_timeouts": 4,
+      "ports": 8,
+      "repeated_ports": 4,
+      "timeout_ports": [
+        {
+          "port": 21000,
+          "distinct_syn": 2,
+          "unanswered_syn_counts": [
+            3
+          ],
+          "time_wait": true
+        },
+        {
+          "port": 21001,
+          "distinct_syn": 2,
+          "unanswered_syn_counts": [
+            3
+          ],
+          "time_wait": true
+        },
+        {
+          "port": 21002,
+          "distinct_syn": 2,
+          "unanswered_syn_counts": [
+            3
+          ],
+          "time_wait": true
+        },
+        {
+          "port": 21003,
+          "distinct_syn": 2,
+          "unanswered_syn_counts": [
+            3
+          ],
+          "time_wait": true
+        }
+      ]
+    },
+    "pair4-candidate-smart": {
+      "controls": {
+        "initial": {
+          "ok": 4
+        },
+        "reuse": {
+          "connect_timeout": 4
+        },
+        "fresh": {
+          "ok": 4
+        }
+      },
+      "logged_connect_timeouts": 4,
+      "ports": 8,
+      "repeated_ports": 4,
+      "timeout_ports": [
+        {
+          "port": 21000,
+          "distinct_syn": 2,
+          "unanswered_syn_counts": [
+            3
+          ],
+          "time_wait": true
+        },
+        {
+          "port": 21001,
+          "distinct_syn": 2,
+          "unanswered_syn_counts": [
+            3
+          ],
+          "time_wait": true
+        },
+        {
+          "port": 21002,
+          "distinct_syn": 2,
+          "unanswered_syn_counts": [
+            3
+          ],
+          "time_wait": true
+        },
+        {
+          "port": 21003,
+          "distinct_syn": 2,
+          "unanswered_syn_counts": [
+            3
+          ],
+          "time_wait": true
+        }
+      ]
+    },
+    "pair6-baseline": {
+      "controls": {
+        "initial": {
+          "ok": 4
+        },
+        "reuse": {
+          "connect_timeout": 4
+        },
+        "fresh": {
+          "ok": 4
+        }
+      },
+      "logged_connect_timeouts": 4,
+      "ports": 8,
+      "repeated_ports": 4,
+      "timeout_ports": [
+        {
+          "port": 21000,
+          "distinct_syn": 2,
+          "unanswered_syn_counts": [
+            3
+          ],
+          "time_wait": true
+        },
+        {
+          "port": 21001,
+          "distinct_syn": 2,
+          "unanswered_syn_counts": [
+            3
+          ],
+          "time_wait": true
+        },
+        {
+          "port": 21002,
+          "distinct_syn": 2,
+          "unanswered_syn_counts": [
+            3
+          ],
+          "time_wait": true
+        },
+        {
+          "port": 21003,
+          "distinct_syn": 2,
+          "unanswered_syn_counts": [
+            3
+          ],
+          "time_wait": true
+        }
+      ]
+    },
+    "pair6-candidate-smart": {
+      "controls": {
+        "initial": {
+          "ok": 4
+        },
+        "reuse": {
+          "connect_timeout": 4
+        },
+        "fresh": {
+          "ok": 4
+        }
+      },
+      "logged_connect_timeouts": 4,
+      "ports": 8,
+      "repeated_ports": 4,
+      "timeout_ports": [
+        {
+          "port": 21000,
+          "distinct_syn": 2,
+          "unanswered_syn_counts": [
+            3
+          ],
+          "time_wait": true
+        },
+        {
+          "port": 21001,
+          "distinct_syn": 2,
+          "unanswered_syn_counts": [
+            3
+          ],
+          "time_wait": true
+        },
+        {
+          "port": 21002,
+          "distinct_syn": 2,
+          "unanswered_syn_counts": [
+            3
+          ],
+          "time_wait": true
+        },
+        {
+          "port": 21003,
+          "distinct_syn": 2,
+          "unanswered_syn_counts": [
+            3
+          ],
+          "time_wait": true
+        }
+      ]
+    },
+    "expiry6": {
+      "controls": {
+        "initial": {
+          "ok": 4
+        },
+        "reuse": {
+          "connect_timeout": 4
+        },
+        "fresh": {
+          "ok": 4
+        },
+        "after_expiry": {
+          "ok": 4
+        }
+      },
+      "logged_connect_timeouts": 4,
+      "ports": 8,
+      "repeated_ports": 4,
+      "timeout_ports": [
+        {
+          "port": 21000,
+          "distinct_syn": 3,
+          "unanswered_syn_counts": [
+            3
+          ],
+          "time_wait": true
+        },
+        {
+          "port": 21001,
+          "distinct_syn": 3,
+          "unanswered_syn_counts": [
+            3
+          ],
+          "time_wait": true
+        },
+        {
+          "port": 21002,
+          "distinct_syn": 3,
+          "unanswered_syn_counts": [
+            3
+          ],
+          "time_wait": true
+        },
+        {
+          "port": 21003,
+          "distinct_syn": 3,
+          "unanswered_syn_counts": [
+            3
+          ],
+          "time_wait": true
+        }
+      ]
+    }
+  },
+  "outage": {
+    "deliveries": 44,
+    "duplicates": 0,
+    "shared_exits": 20,
+    "silent": 40,
+    "skipped": 40,
+    "recoveries": 2,
+    "idle_udp_frozen": true,
+    "tcp_freeze_ms": [
+      6994,
+      6973
+    ],
+    "learning": {
+      "sites": 2,
+      "speed_keys": 0,
+      "real_samples": 4
+    }
+  },
+  "listener_failure": [
+    {
+      "family": "4",
+      "initial": 7,
+      "alternate": 8,
+      "concurrent": 32,
+      "deliveries": 34,
+      "duplicates": 0,
+      "established_completed": true
+    },
+    {
+      "family": "6",
+      "initial": 3,
+      "alternate": 6,
+      "concurrent": 32,
+      "deliveries": 34,
+      "duplicates": 0,
+      "established_completed": true
+    }
+  ]
+}

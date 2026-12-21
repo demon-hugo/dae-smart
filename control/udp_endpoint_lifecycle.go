@@ -14,6 +14,7 @@ import (
 	"os"
 	"reflect"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -94,9 +95,11 @@ func (ue *UdpEndpoint) TrackUdpConnStateTuplePair(src, dst netip.AddrPort) {
 	if ue == nil || !src.IsValid() || !dst.IsValid() {
 		return
 	}
-	forward := bpfTuplesKeyFromAddrPorts(src, dst, uint8(syscall.IPPROTO_UDP))
-	reverse := bpfTuplesKeyFromAddrPorts(dst, src, uint8(syscall.IPPROTO_UDP))
-
+	// Steady-state packets repeat the same pair. Check it before taking the
+	// mutex or building keys so the per-packet path has no lock or allocation.
+	if current := ue.udpConnStateLastPair.Load(); current.matches(src, dst) {
+		return
+	}
 	ue.udpConnStateMu.Lock()
 	if ue.udpConnStateClosed {
 		ue.udpConnStateMu.Unlock()
@@ -107,13 +110,14 @@ func (ue *UdpEndpoint) TrackUdpConnStateTuplePair(src, dst netip.AddrPort) {
 		ue.udpConnStateMu.Unlock()
 		return
 	}
-	// Swap publishes the new pair and hands back the previous one atomically
-	// with respect to the pin bookkeeping below.
-	previous := ue.udpConnStateLastPair.Swap(&udpConnStateTuplePairSnapshot{src: src, dst: dst})
+	previous := ue.udpConnStateLastPair.Load()
 	if previous.matches(src, dst) {
 		ue.udpConnStateMu.Unlock()
 		return
 	}
+	forward := bpfTuplesKeyFromAddrPorts(src, dst, uint8(syscall.IPPROTO_UDP))
+	reverse := bpfTuplesKeyFromAddrPorts(dst, src, uint8(syscall.IPPROTO_UDP))
+	ue.udpConnStateLastPair.Store(&udpConnStateTuplePairSnapshot{src: src, dst: dst})
 	if ue.udpConnStateTuples == nil {
 		ue.udpConnStateTuples = make(map[bpfTuplesKey]struct{}, 4)
 	}
@@ -624,6 +628,9 @@ func (ue *UdpEndpoint) armWriteDeadline(now time.Time) {
 }
 
 func (ue *UdpEndpoint) WriteTo(b []byte, addr string) (int, error) {
+	if addr != ue.DialTarget && ue.smartObservation != nil && !ue.smartObservation.finished.Load() {
+		ue.smartObservation.invalidate()
+	}
 	// Fast dead check: avoid work on an already-dead endpoint.
 	if ue.dead.Load() {
 		return 0, net.ErrClosed
@@ -641,17 +648,15 @@ func (ue *UdpEndpoint) WriteTo(b []byte, addr string) (int, error) {
 		}
 	}
 
-	if !ue.hasReply.Load() {
+	if !ue.hasReply.Load() && ue.requiresInitialReplyGuard() {
 		ue.rememberPendingReplyPeer(addr)
 	}
 
-	// Refresh TTL on write to keep endpoint alive for active connections
-	ue.RefreshTtl()
-
-	// Single wall-clock sample shared by the stale-session check and the write
-	// deadline arming below; the post-write timestamp is sampled separately so
-	// lastSendNano reflects the actual send completion.
+	// Single wall-clock sample shared by TTL refresh, stale-session check,
+	// write-deadline arming and the first Smart send timestamp; only the
+	// post-write timestamp for lastSendNano is sampled separately.
 	now := time.Now()
+	ue.RefreshTtlWithTime(now.UnixNano())
 
 	// A session that was established (hasReply) but whose both directions
 	// went silent for the flow's stale timeout is presumed to be starting a
@@ -716,8 +721,13 @@ func (ue *UdpEndpoint) WriteTo(b []byte, addr string) (int, error) {
 	// Check again - endpoint may have died.
 	// The underlying conn.WriteTo is thread-safe; we accept a small race window
 	// for performance. Write errors will mark the endpoint dead for cleanup.
+	smartObs := ue.smartObservation
+	smartSend := smartObs != nil && !smartObs.finished.Load() && !smartObs.sentOnce.Load()
 	n, err := ue.conn.WriteTo(b, addr)
 	if err != nil {
+		if smartObs != nil && smartPeerError(err) {
+			smartObs.failed()
+		}
 		return n, ue.handleWriteError(err)
 	}
 	// UDP datagrams are atomic: a successful WriteTo either wrote the whole
@@ -727,8 +737,12 @@ func (ue *UdpEndpoint) WriteTo(b []byte, addr string) (int, error) {
 	// a short write (n < len(b)) is a real failure. Treating n > len(b) as a
 	// short write would retire healthy endpoints and drop packets.
 	if n < len(b) {
+		smartObs.failed()
 		ue.retire()
 		return n, fmt.Errorf("%w: udp endpoint wrote %d/%d bytes to %s", io.ErrShortWrite, n, len(b), addr)
+	}
+	if smartSend {
+		smartObs.sentAt(now)
 	}
 	ue.hasSent.Store(true)
 	ue.lastSendNano.Store(time.Now().UnixNano())
@@ -789,6 +803,7 @@ func (ue *UdpEndpoint) handleWriteError(err error) error {
 
 func (ue *UdpEndpoint) Close() error {
 	ue.closeOnce.Do(func() {
+		ue.smartObservation.close()
 		ue.dead.Store(true)
 		ue.expiresAtNano.Store(0)
 		ue.stopTransportReceiver()
@@ -833,15 +848,11 @@ func (ue *UdpEndpoint) RefreshTtl() {
 }
 
 func (ue *UdpEndpoint) natTimeout() time.Duration {
-	ue.natTimeoutMu.RLock()
-	defer ue.natTimeoutMu.RUnlock()
-	return ue.NatTimeout
+	return time.Duration(ue.natTimeoutNano.Load())
 }
 
 func (ue *UdpEndpoint) setNatTimeout(timeout time.Duration) {
-	ue.natTimeoutMu.Lock()
-	ue.NatTimeout = timeout
-	ue.natTimeoutMu.Unlock()
+	ue.natTimeoutNano.Store(int64(timeout))
 }
 
 // requiresInitialReplyGuard reports whether dae needs to verify the first
@@ -870,39 +881,62 @@ func (ue *UdpEndpoint) markReplied(nowNano int64) {
 	ue.RefreshTtlWithTime(nowNano)
 }
 
+type udpEndpointPendingReplyState struct {
+	mu    sync.Mutex
+	peers [udpEndpointPendingReplyPeerLimit]netip.AddrPort
+	count int
+	next  int
+}
+
+func (ue *UdpEndpoint) pendingReplyState() *udpEndpointPendingReplyState {
+	for {
+		if state := ue.pendingReply.Load(); state != nil {
+			return state
+		}
+		fresh := &udpEndpointPendingReplyState{}
+		if ue.pendingReply.CompareAndSwap(nil, fresh) {
+			return fresh
+		}
+	}
+}
+
 func (ue *UdpEndpoint) rememberPendingReplyPeer(addr string) {
 	addrPort, err := netip.ParseAddrPort(addr)
 	if err != nil || !addrPort.IsValid() {
 		return
 	}
 
-	ue.pendingReplyMu.Lock()
-	defer ue.pendingReplyMu.Unlock()
+	state := ue.pendingReplyState()
+	state.mu.Lock()
+	defer state.mu.Unlock()
 
-	for i := 0; i < ue.pendingReplyPeerCount; i++ {
-		if ue.pendingReplyPeers[i] == addrPort {
+	for i := 0; i < state.count; i++ {
+		if state.peers[i] == addrPort {
 			return
 		}
 	}
 
-	if ue.pendingReplyPeerCount < len(ue.pendingReplyPeers) {
-		ue.pendingReplyPeers[ue.pendingReplyPeerCount] = addrPort
-		ue.pendingReplyPeerCount++
+	if state.count < len(state.peers) {
+		state.peers[state.count] = addrPort
+		state.count++
 		return
 	}
 
-	ue.pendingReplyPeers[ue.pendingReplyPeerNext] = addrPort
-	ue.pendingReplyPeerNext = (ue.pendingReplyPeerNext + 1) % len(ue.pendingReplyPeers)
+	state.peers[state.next] = addrPort
+	state.next = (state.next + 1) % len(state.peers)
 }
 
 func (ue *UdpEndpoint) clearPendingReplyPeers() {
-	ue.pendingReplyMu.Lock()
-	defer ue.pendingReplyMu.Unlock()
-
-	ue.pendingReplyPeerCount = 0
-	ue.pendingReplyPeerNext = 0
-	for i := range ue.pendingReplyPeers {
-		ue.pendingReplyPeers[i] = netip.AddrPort{}
+	state := ue.pendingReply.Swap(nil)
+	if state == nil {
+		return
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	state.count = 0
+	state.next = 0
+	for i := range state.peers {
+		state.peers[i] = netip.AddrPort{}
 	}
 }
 
@@ -914,16 +948,20 @@ func (ue *UdpEndpoint) acceptsInitialReplyFrom(from netip.AddrPort) bool {
 		return true
 	}
 
-	ue.pendingReplyMu.Lock()
-	defer ue.pendingReplyMu.Unlock()
+	state := ue.pendingReply.Load()
+	if state == nil {
+		return ue.poolKey.Dst.IsValid() && from == ue.poolKey.Dst
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
 
-	if ue.pendingReplyPeerCount == 0 {
+	if state.count == 0 {
 		return ue.poolKey.Dst.IsValid() && from == ue.poolKey.Dst
 	}
 
 	allowSameIPFallback := ue.poolKey.Dst.Port() == 0
-	for i := 0; i < ue.pendingReplyPeerCount; i++ {
-		expected := ue.pendingReplyPeers[i]
+	for i := 0; i < state.count; i++ {
+		expected := state.peers[i]
 		if from == expected {
 			return true
 		}

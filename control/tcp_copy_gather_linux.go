@@ -14,6 +14,7 @@ import (
 	"net"
 	"syscall"
 
+	"github.com/daeuniverse/dae/component/sniffing"
 	"github.com/daeuniverse/outbound/netproxy"
 	"golang.org/x/sys/unix"
 )
@@ -82,6 +83,17 @@ func tryRelayGatherWrite(ctx context.Context, dst netproxy.Conn, src netproxy.Co
 	if !relayGatherWriteEnabled {
 		return 0, nil, false
 	}
+	// The Smart wrapper deliberately hides writev, so probing FIONREAD
+	// cannot combine the sniffer prefix and body into one socket write.
+	// Flush the prefix synchronously, then keep reading through Sniffer
+	// (it may still own data or an error). Never replay a partial write.
+	if observed, ok := dst.(*smartTCPConn); ok {
+		if sniffer, ok := src.(*sniffing.ConnSniffer); ok {
+			if _, plain := observed.Conn.(*net.TCPConn); plain {
+				return relaySmartSniffed(ctx, observed, sniffer, record, onActive)
+			}
+		}
+	}
 	var sourceSegScratch [relayGatherInlineSegmentCap][]byte
 	segments := relayTakeSourceSegments(src, &sourceSegScratch)
 	if len(segments) == 0 {
@@ -143,6 +155,33 @@ func tryRelayGatherWrite(ctx context.Context, dst netproxy.Conn, src netproxy.Co
 
 	n, err := relayCopyLoop(ctx, dst, src, buf, record, onActive)
 	return written + n, err, true
+}
+
+func relaySmartSniffed(ctx context.Context, dst *smartTCPConn, src *sniffing.ConnSniffer, record, onActive func(int64)) (int64, error, bool) {
+	prefix := src.TakeRelayPrefix()
+	if len(prefix) == 0 {
+		return 0, nil, false
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err, true
+	}
+	n, err := dst.Write(prefix)
+	if n > 0 {
+		record(int64(n))
+		onActive(int64(n))
+	}
+	if err != nil {
+		return int64(n), err, true
+	}
+	if n != len(prefix) {
+		return int64(n), io.ErrShortWrite, true
+	}
+	// The first outbound write has already armed the observer. Avoid
+	// timestamping every subsequent upload chunk on this plain socket.
+	buf := relayCopyBufferPool.Get().(*[]byte)
+	defer relayCopyBufferPool.Put(buf)
+	m, err := relayCopyLoop(ctx, dst.Conn, src, *buf, record, onActive)
+	return int64(n) + m, err, true
 }
 
 func relayGatherWriteTCPConn(conn netproxy.Conn) (*net.TCPConn, bool) {

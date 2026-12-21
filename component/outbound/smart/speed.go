@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package smart
+
+import (
+	"math"
+	"slices"
+	"time"
+)
+
+// Each key identifies a registered domain and TCP family, not the wider
+// service. The monotone queue stores only samples that can become the minimum.
+type speedPoint struct {
+	At      time.Time
+	Elapsed time.Duration
+}
+type speedHistory struct {
+	Minima []speedPoint
+	Recent [3]time.Time
+}
+type speedState struct {
+	bucket int
+	speedHistory
+	source, alternate                  string
+	slow                               [3]speedPoint
+	baseline, original, first          time.Duration
+	verifyUntil, cooldown, preferUntil time.Time
+	revision                           uint64
+	announced                          uint64
+	settled                            bool
+}
+
+func (h *speedHistory) expire(now time.Time) {
+	for len(h.Minima) > 0 && now.Sub(h.Minima[0].At) >= 24*time.Hour {
+		h.Minima = h.Minima[1:]
+	}
+}
+func (h *speedHistory) add(now time.Time, d time.Duration) {
+	h.expire(now)
+	for len(h.Minima) > 0 && h.Minima[len(h.Minima)-1].Elapsed >= d {
+		h.Minima = h.Minima[:len(h.Minima)-1]
+	}
+	// Bound the monotone queue without discarding the fastest baseline. The
+	// slowest old candidate is the least likely future minimum, so replace it
+	// with the new sample instead of forgetting the site's whole history.
+	if len(h.Minima) >= 64 {
+		h.Minima = h.Minima[:len(h.Minima)-1]
+	}
+	h.Minima = append(h.Minima, speedPoint{now, d})
+	h.Recent = [3]time.Time{h.Recent[1], h.Recent[2], now}
+}
+func (s *speedState) stop(now time.Time, cooldown time.Duration) {
+	s.revision++
+	s.source = ""
+	s.alternate = ""
+	s.verifyUntil = time.Time{}
+	s.preferUntil = time.Time{}
+	s.first = 0
+	s.slow = [3]speedPoint{}
+	s.cooldown = now.Add(cooldown)
+	s.settled = false
+}
+
+// Applied after the normal service choice. Only a subsequent real connection
+// can start validation. In-flight tickets cannot complete a different trial.
+func (e *Engine) speedPick(key string, now time.Time, ids []string, scores []float64, chosen int, pinned bool, siteID, siteLabel string, bucket int) (int, uint64) {
+	s := e.speeds[key]
+	if s == nil {
+		return chosen, 0
+	}
+	if pinned {
+		s.stop(now, 0)
+		return chosen, s.revision
+	}
+	if s.verifyUntil.IsZero() && s.preferUntil.IsZero() {
+		return chosen, s.revision
+	}
+	if !now.Before(s.verifyUntil) && !now.Before(s.preferUntil) {
+		e.stats["speed_expired"]++
+		s.stop(now, 5*time.Minute)
+		return chosen, s.revision
+	}
+	// A normal slow-window or failure switch supersedes the speed trial
+	// instead of being overridden on every new connection. After degradation
+	// is settled, only the alternate itself keeps the preference; switching
+	// back to the original or to a third member ends the trial.
+	if s.alternate != "" && ((s.settled && ids[chosen] != s.alternate) ||
+		(ids[chosen] != s.source && ids[chosen] != s.alternate)) {
+		s.stop(now, 0)
+		return chosen, s.revision
+	}
+	alt := -1
+	for i, id := range ids {
+		if id == "" || id == s.source || math.IsInf(scores[i], 1) {
+			continue
+		}
+		if s.alternate != "" && id != s.alternate {
+			continue
+		}
+		if alt < 0 || scores[i] < scores[alt] {
+			alt = i
+		}
+	}
+	if alt < 0 {
+		s.stop(now, 5*time.Minute)
+		e.stats["speed_inconclusive"]++
+		return chosen, s.revision
+	}
+	if s.alternate == "" {
+		s.alternate = ids[alt]
+		e.stats["speed_trials"]++
+	}
+	if alt != chosen && s.announced != s.revision {
+		s.announced = s.revision
+		e.recordDecision(Decision{
+			At: now, SiteID: siteID, SiteLabel: siteLabel, Bucket: bucket,
+			From: s.source, To: ids[alt], Reason: ReasonSlowTransfer,
+		})
+	}
+	return alt, s.revision
+}
+
+// Transfer is the time between first byte and the first complete MiB.
+// No UDP, incomplete response, untrusted timing or speculative traffic.
+func (t *Ticket) Transfer(d time.Duration) {
+	if t == nil || t.bucket > 1 || d <= 0 || d > 24*time.Hour {
+		return
+	}
+	e := t.engine
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if t.measured || !t.cancelled || e.frozen[t.bucket] {
+		return
+	}
+	t.measured = true
+	now := e.now()
+	e.stats["mib_samples"]++
+	e.stats["mib_us_total"] += uint64(d.Microseconds())
+	e.stats["dial_to_mib_us_total"] += uint64((t.firstDelay + d).Microseconds())
+	if t.speedKey == "" || t.pinned {
+		return
+	}
+	s := e.speeds[t.speedKey]
+	if s == nil {
+		if len(e.speeds) >= maxSites {
+			var oldest string
+			var at time.Time
+			for k, v := range e.speeds {
+				if oldest == "" || v.Recent[2].Before(at) {
+					oldest, at = k, v.Recent[2]
+				}
+			}
+			delete(e.speeds, oldest)
+			e.stats["speed_evictions"]++
+		}
+		s = &speedState{}
+		e.speeds[t.speedKey] = s
+	}
+	s.bucket = t.bucket
+	s.expire(now)
+	defer s.add(now, d)
+	if t.speedRevision != s.revision || now.Before(s.cooldown) || now.Before(s.preferUntil) {
+		return
+	}
+	if !s.verifyUntil.IsZero() {
+		if !now.Before(s.verifyUntil) || s.alternate != t.node {
+			return
+		}
+		if s.first == 0 {
+			s.first = d
+			return
+		}
+		median := (s.first + d) / 2
+		switch {
+		case median*5 <= s.original*3 && median <= 2*s.baseline:
+			s.preferUntil = now.Add(10 * time.Minute)
+			s.verifyUntil = time.Time{}
+			s.settled = true
+			s.revision++
+			if site := e.sites[t.site]; site != nil && t.site != "" && s.alternate != "" {
+				site.Exceptions[t.bucket] = s.alternate
+				site.SwitchAt[t.bucket] = now
+				site.Slow[t.bucket] = 0
+				site.slowAt[t.bucket] = time.Time{}
+			}
+			e.stats["speed_degraded"]++
+		case median > 3*s.baseline && median*4 >= s.original*3 && median*4 <= s.original*5:
+			label := ""
+			if site := e.sites[t.site]; site != nil {
+				label = site.label
+			}
+			e.recordDecision(Decision{
+				At: now, SiteID: t.site, SiteLabel: label, Bucket: t.bucket,
+				From: s.source, Reason: ReasonSiteLimited,
+				LatencyMs: float64(median) / float64(time.Millisecond),
+				BestMs:    float64(s.baseline) / float64(time.Millisecond),
+			})
+			s.stop(now, 10*time.Minute)
+			e.stats["speed_site_limited"]++
+		default:
+			s.stop(now, 5*time.Minute)
+			e.stats["speed_inconclusive"]++
+		}
+		return
+	}
+	if s.source != t.node {
+		s.slow = [3]speedPoint{}
+		s.source = t.node
+	}
+	if len(s.Minima) == 0 || now.Sub(s.Recent[0]) >= 24*time.Hour {
+		s.slow = [3]speedPoint{}
+		return
+	}
+	best := s.Minima[0].Elapsed
+	if d <= 3*best || d-best < 500*time.Millisecond {
+		s.slow = [3]speedPoint{}
+		return
+	}
+	s.slow = [3]speedPoint{s.slow[1], s.slow[2], {now, d}}
+	if now.Sub(s.slow[0].At) > 10*time.Minute {
+		return
+	}
+	times := []time.Duration{s.slow[0].Elapsed, s.slow[1].Elapsed, d}
+	slices.Sort(times)
+	s.baseline = best
+	s.original = times[1]
+	s.verifyUntil = now.Add(2 * time.Minute)
+	s.revision++
+	e.stats["speed_suspected"]++
+}

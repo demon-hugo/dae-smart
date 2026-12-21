@@ -10,30 +10,35 @@ import (
 	stderrors "errors"
 	"fmt"
 	"net/netip"
+	"time"
 
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/common/consts"
 	commonerrors "github.com/daeuniverse/dae/common/errors"
 	ob "github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
+	"github.com/daeuniverse/dae/component/outbound/smart"
 	"github.com/daeuniverse/outbound/netproxy"
 )
 
 type proxyDialParam struct {
-	Outbound    consts.OutboundIndex
-	Must        bool
-	Domain      string
-	Mac         [6]uint8
-	Dscp        uint8
-	ProcessName [16]uint8
-	Src         netip.AddrPort
-	Dest        netip.AddrPort
-	Mark        uint32
-	Network     string         // e.g. "tcp", "udp"
-	Excluded    *dialer.Dialer // Dialer to exclude in selection
+	Outbound     consts.OutboundIndex
+	Must         bool
+	Domain       string
+	Mac          [6]uint8
+	Dscp         uint8
+	ProcessName  [16]uint8
+	Src          netip.AddrPort
+	Dest         netip.AddrPort
+	Mark         uint32
+	Network      string           // e.g. "tcp", "udp"
+	Excluded     *dialer.Dialer   // Dialer to exclude in selection
+	ExcludedList []*dialer.Dialer // Additional failed Smart candidates for ordered retry
 }
 
 type proxyDialResult struct {
+	SmartTicket             *smart.Ticket
+	SmartStarted            time.Time
 	OutboundIndex           consts.OutboundIndex
 	Outbound                *ob.DialerGroup
 	Dialer                  *dialer.Dialer
@@ -183,12 +188,42 @@ func (c *ControlPlane) chooseProxyDialer(p *proxyDialParam) (*proxyDialResult, e
 	}
 
 	strictIpVersion := dialIp
-	d, _, admissionNetworkType, err := outbound.SelectWithExclusionResult(selectionNetworkType, strictIpVersion, p.Excluded)
+	smartSite := smartSelectionSite(domain, dst)
+	selectCandidate := func(nt *dialer.NetworkType, strict bool) (*dialer.Dialer, time.Duration, *dialer.NetworkType, *smart.Ticket, error) {
+		if dst.Port() == 53 {
+			d, latency, selected, err := outbound.SelectWithExclusionResult(nt, strict, p.Excluded)
+			return d, latency, selected, nil, err
+		}
+		if len(p.ExcludedList) == 0 {
+			return outbound.SelectSmart(smartSite, nt, strict, p.Excluded)
+		}
+		excluded := make([]*dialer.Dialer, 0, len(p.ExcludedList)+1)
+		if p.Excluded != nil {
+			excluded = append(excluded, p.Excluded)
+		}
+		for _, d := range p.ExcludedList {
+			if d == nil {
+				continue
+			}
+			dup := false
+			for _, seen := range excluded {
+				if seen == d {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				excluded = append(excluded, d)
+			}
+		}
+		return outbound.SelectSmartExcluding(smartSite, nt, strict, excluded)
+	}
+	d, _, admissionNetworkType, ticket, err := selectCandidate(selectionNetworkType, strictIpVersion)
 	if stderrors.Is(err, ob.ErrNoAliveDialer) {
 		// Fallback for UDP/TCP: if selection failed (probably due to health check fail),
 		// try the other IP version if strictIpVersion is not absolutely required by domain routing.
 		altType := alternateNetworkType(selectionNetworkType)
-		d, _, admissionNetworkType, err = outbound.SelectWithExclusionResult(altType, false, p.Excluded)
+		d, _, admissionNetworkType, ticket, err = selectCandidate(altType, false)
 		if err == nil {
 			selectionNetworkType = altType
 		}
@@ -220,6 +255,7 @@ func (c *ControlPlane) chooseProxyDialer(p *proxyDialParam) (*proxyDialResult, e
 		OutboundIndex: outboundIndex,
 		Outbound:      outbound,
 		Dialer:        d,
+		SmartTicket:   ticket,
 		DialTarget:    dialTarget,
 		Network: func() string {
 			if p.Network == "udp" {
@@ -243,11 +279,23 @@ func (c *ControlPlane) routeDial(ctx context.Context, p *proxyDialParam) (netpro
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// Smart attempts share one budget. Preserve ordinary policies' timeout behavior.
+	copyParam := *p
+	p = &copyParam
 	var lastRes *proxyDialResult
 	var lastErr error
-	for attempt := range 2 {
+	var budget time.Time
+	var failedSmartTicket *smart.Ticket
+	smartRetries := 0
+	for attempt := 0; ; attempt++ {
 		res, err := c.chooseProxyDialer(p)
 		if err != nil {
+			if failedSmartTicket != nil && lastErr != nil {
+				// No further distinct candidate is available; report the last
+				// dial error rather than masking it with selection exhaustion.
+				c.noteOutboundDialError(lastRes)
+				return nil, lastRes, lastErr
+			}
 			if res != nil {
 				c.noteOutboundDialError(res)
 			} else if p.Outbound != consts.OutboundBlock {
@@ -255,15 +303,44 @@ func (c *ControlPlane) routeDial(ctx context.Context, p *proxyDialParam) (netpro
 			}
 			return nil, res, err
 		}
+		if failedSmartTicket != nil {
+			failedSmartTicket.Retry()
+			failedSmartTicket = nil
+			smartRetries++
+		}
 		lastRes = res
-
-		dialCtx, cancel := context.WithTimeout(ctx, consts.DefaultDialTimeout)
+		// Anchor the Smart deadline once. Each failed dial still loses its
+		// own context immediately, without nesting two timers on success.
+		if attempt == 0 && res.Outbound.IsSmart() {
+			budget = time.Now().Add(consts.DefaultDialTimeout)
+		}
+		deadline := budget
+		if deadline.IsZero() {
+			deadline = time.Now().Add(consts.DefaultDialTimeout)
+		}
+		dialCtx, cancel := context.WithDeadline(ctx, deadline)
+		if res.SmartTicket != nil {
+			res.SmartStarted = time.Now()
+		}
 		conn, err := res.Dialer.DialContext(dialCtx, res.Network, res.DialTarget)
+		expired := err != nil && dialCtx.Err() != nil
 		cancel()
 		if err == nil {
 			return conn, res, nil
 		}
 		lastErr = err
+		if res.SmartTicket != nil {
+			if !expired && ctx.Err() == nil && smartPeerError(err) {
+				res.SmartTicket.Failure()
+			}
+			if smartRetries < 2 && !expired && ctx.Err() == nil && time.Now().Before(deadline) && !commonerrors.IsCanceledOrClosed(err) && !res.Outbound.PinsSelection(selectionSlot(p.Network)) {
+				failedSmartTicket = res.SmartTicket
+				p.ExcludedList = append(p.ExcludedList, res.Dialer)
+				continue
+			}
+			c.noteOutboundDialError(res)
+			return nil, res, err
+		}
 		if attempt > 0 || !shouldForceMarkUnavailableOnProxyDialError(err) {
 			l4proto := consts.L4ProtoStr(p.Network)
 			if res.SelectionNetworkTypeObj != nil {
@@ -280,10 +357,6 @@ func (c *ControlPlane) routeDial(ctx context.Context, p *proxyDialParam) (netpro
 			)
 		}
 	}
-	if lastRes != nil {
-		c.noteOutboundDialError(lastRes)
-	}
-	return nil, lastRes, lastErr
 }
 
 // noteOutboundDialError counts a failed dial against the selected outbound.
@@ -293,4 +366,31 @@ func (c *ControlPlane) noteOutboundDialError(res *proxyDialResult) {
 		return
 	}
 	c.outboundCountersForIndex(res.OutboundIndex).AddError()
+}
+
+func selectionSlot(network string) ob.SelectionNetwork {
+	if network == "udp" {
+		return ob.SelectionNetworkUDP
+	}
+	return ob.SelectionNetworkTCP
+}
+
+// smartSelectionSite keeps the sniffed domain for site memory and gives
+// domainless connections a stable per-destination-IP identity instead of
+// rotating tied exits on every selection.
+func smartSelectionSite(domain string, dst netip.AddrPort) string {
+	if domain != "" {
+		return domain
+	}
+	if !dst.IsValid() || !dst.Addr().IsValid() {
+		return ""
+	}
+	addr := dst.Addr()
+	if addr.Is4In6() {
+		addr = addr.Unmap()
+	}
+	if addr.Zone() != "" {
+		addr = addr.WithZone("")
+	}
+	return "ip:" + addr.String()
 }

@@ -82,6 +82,7 @@ type ControlPlane struct {
 	dnsHandoffMu         sync.Mutex
 	dnsHandoffController atomic.Pointer[DnsController]
 	onceNetworkReady     sync.Once
+	smartChecks          sync.Once
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -701,6 +702,11 @@ func NewControlPlaneWithContextOptions(
 				log.Debugln("\t<Empty>")
 			}
 		}
+		if policy.Policy == consts.DialerSelectionPolicy_Smart {
+			// The group scheduler, not the per-member ticker, owns Smart cadence.
+			group.CheckInterval = 0
+			group.CheckTolerance = 0
+		}
 		groupOption, err := parseGroupOverrideOptionWithRuntime(group, *global, log, option)
 		finalOption := option
 		if err == nil && groupOption != nil {
@@ -904,6 +910,11 @@ func NewControlPlaneWithContextOptions(
 	}})
 	egressRuntime.configureResources(outbounds, egressDialers, DefaultUdpEndpointPool.forgetDialerEpochs)
 	var planeDeferFuncs []func() error
+	for _, g := range outbounds {
+		if g.IsSmart() {
+			planeDeferFuncs = append(planeDeferFuncs, g.ShareSmartState("/var/lib/dae/smart"))
+		}
+	}
 	if option.DaeDNS != nil {
 		planeDeferFuncs = append(planeDeferFuncs, option.DaeDNS.Close)
 	}

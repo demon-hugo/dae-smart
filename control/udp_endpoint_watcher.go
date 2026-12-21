@@ -223,10 +223,14 @@ func (ue *UdpEndpoint) handleReceivedPacket(packet *netproxy.ReceivedPacket) boo
 		packet.Release()
 		return true
 	}
+	now := time.Now()
+	if len(packet.Data) > 0 && ue.smartObservation != nil && !ue.smartObservation.finished.Load() {
+		ue.smartObservation.response(now)
+	}
 	if lifecycle, ok := newUdpSessionLifecycleContext(ue, consts.IpVersionFromAddr(from.Addr())); ok {
-		lifecycle.handleReply(ue, time.Now().UnixNano())
+		lifecycle.handleReply(ue, now.UnixNano())
 	} else {
-		ue.markReplied(time.Now().UnixNano())
+		ue.markReplied(now.UnixNano())
 	}
 
 	if !ue.enqueueReceivedReply(packet.Data, from, packet.Release) {
@@ -284,10 +288,14 @@ func (ue *UdpEndpoint) startReadLoop() {
 			}
 			continue
 		}
+		now := time.Now()
+		if n > 0 && ue.smartObservation != nil && !ue.smartObservation.finished.Load() {
+			ue.smartObservation.response(now)
+		}
 		if lifecycle, ok := newUdpSessionLifecycleContext(ue, consts.IpVersionFromAddr(from.Addr())); ok {
-			lifecycle.handleReply(ue, time.Now().UnixNano())
+			lifecycle.handleReply(ue, now.UnixNano())
 		} else {
-			ue.markReplied(time.Now().UnixNano())
+			ue.markReplied(now.UnixNano())
 		}
 		// Dispatch reply asynchronously by transferring ownership of the current
 		// read buffer to the sender goroutine. This removes one per-packet copy

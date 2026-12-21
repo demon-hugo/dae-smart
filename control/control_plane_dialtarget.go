@@ -22,19 +22,7 @@ import (
 )
 
 func (c *ControlPlane) ActivateCheck() {
-	for _, g := range c.outbounds {
-		// Only activate health checks for outbounds referenced by routing rules.
-		// This significantly reduces startup time when subscription has many nodes
-		// but only a few groups are actually used in routing.
-		if _, referenced := c.referencedOutbounds[g.Name]; !referenced {
-			c.log.Debugf("Skip health check for unreferenced outbound: %v", g.Name)
-			continue
-		}
-		for _, d := range g.Dialers {
-			// We only activate check of nodes that have a group.
-			d.ActivateCheck()
-		}
-	}
+	c.activateSmartChecks()
 }
 
 // OnHealthCheckSuccess is called when a dialer passes health check.

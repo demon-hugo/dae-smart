@@ -101,7 +101,8 @@ Available functions: name, subtag. Not operator is supported.
 Available keys in name function: keyword, regex. No key indicates full match.
 Available keys in subtag function: regex. No key indicates full match.`,
 	"policy": `Dialer selection policy. For each new connection, select a node as dialer from group by this policy.
-Available values: random, fixed, select, min, min_avg10, min_moving_avg.
+Available values: random, fixed, select, min, min_avg10, min_moving_avg, smart.
+smart: Learn from real connections, prefer a stable service exit and test batches every five minutes.
 random: Select randomly.
 fixed: Select the fixed node. Connectivity check will be disabled.
 select: Keep a switchable node. select alone starts at the first member, select(n) at the n-th member. The choice can be changed at runtime through the native API and is never written back to the configuration, so a reload returns to the configured index. Connectivity check will be disabled.
@@ -109,6 +110,8 @@ min: Select node by the latency of last check.
 min_avg10: Select node by the average of latencies of last 10 checks.
 min_moving_avg: Select node by the moving average of latencies of checks, which means more recent latencies have higher weight.
 `,
+	"smart_priority":        "Smart only. Ordered semicolon-separated name regex:positive multiplier pairs.",
+	"smart_disabled":        "Smart only. Exclude matching member names from new selections.",
 	"tcp_check_url":         "Override global config.",
 	"tcp_check_http_method": "Override global config.",
 	"udp_check_dns":         "Override global config.",

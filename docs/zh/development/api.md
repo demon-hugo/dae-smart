@@ -14,6 +14,7 @@ listener 的配置、认证、TLS、Host/Origin 校验与自托管前端见
 - `GET /api/v1/runtime/traffic/history?window_seconds=&max_points=`
 - `GET /api/v1/groups`
 - `GET /api/v1/groups/{group_id}`
+- `GET /api/v1/groups/{group_id}/smart-decisions` — Smart 组的站点当前出口与近期切换事件（仅内存，不持久化）
 - `GET /api/v1/groups/{group_id}/config`（只读，`ETag` 为配置 revision）
 - `PATCH /api/v1/groups/{group_id}/config`（受配置写入闸门约束）
 - `PUT /api/v1/groups/{group_id}/selection` — 切换 `select` 组成员，或在自动策略上
@@ -134,6 +135,18 @@ pin 在该 transport 上优先于自动策略，且与 `selector` 一样忽略�
 
 `config` 始终返回契约要求的 7 个 key，组未设置时为 `null`；另有 `x-dae` 携带 dae 自己的
 `check_addresses`、`tcp_check_http_method`、`udp_check_dns`。
+
+`GET /api/v1/groups/{group_id}/smart-decisions` 仅对 `smart` 策略组可用，其他策略返回
+`422 unsupported_value`，未知组返回 `404 resource_not_found`。查询参数 `site_limit` 为
+1–500（默认 100），`event_limit` 为 1–512（默认 100）。`sites[]` 按最近使用倒序给出每个
+站点的 `site_id`（带密钥哈希前 12 位）、仅内存的站点标签 `site`（域名或服务名）与各网络桶
+`tcp4`/`tcp6`/`udp4`/`udp6` 的当前成员、首响 EWMA（`average_response_ms`）、样本数、失败数、
+慢窗计数和确认状态；尚未使用的桶省略。`events[]` 最新在前，记录切换或归因事件：`at`、
+`site_id`、`site`、`bucket`、`from_member_id`、`to_member_id`、`reason` 及可选数值字段。
+事件原因包括 `connection_failure`（故障或排除后换成员）、`faster_member`（连续慢窗后切换）、
+`slow_transfer`（首 MiB 速度验证后切到备用）和 `site_limited`（备用同样慢，归因站点限速）。
+事件环固定 512 条，进程重启或 reload 后清空；站点标签与事件只存在内存中，不写入
+`/var/lib/dae/smart` 快照，也不改变既有 `runtime.smart` 聚合计数。
 
 `runtime.health` 按成员与网络 key（TCP、DNS-UDP、data-UDP，各自再分 IP 版本）列出观测，
 含 `state`、`latency_ms`、`moving_avg_ms`、`avg10_ms`、`observed_at`。`purpose`

@@ -14,6 +14,7 @@ import (
 	"github.com/daeuniverse/dae/common/assets"
 	"github.com/daeuniverse/dae/common/consts"
 	"github.com/daeuniverse/dae/component/dns"
+	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/routing"
 	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/control"
@@ -35,6 +36,12 @@ var (
 			if err != nil {
 				fmt.Println(err)
 				os.Exit(1)
+			}
+			for i := range conf.Group {
+				if _, err := outbound.NewDialerSelectionPolicyFromGroupParam(&conf.Group[i]); err != nil {
+					fmt.Printf("group %q: %v\n", conf.Group[i].Name, err)
+					os.Exit(1)
+				}
 			}
 			if err := conf.Api.Validate(); err != nil {
 				fmt.Println(err)

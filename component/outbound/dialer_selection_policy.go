@@ -16,6 +16,7 @@ import (
 type DialerSelectionPolicy struct {
 	Policy     consts.DialerSelectionPolicy
 	FixedIndex int
+	smart      *smartOptions
 }
 
 func NewDialerSelectionPolicyFromGroupParam(param *config.Group) (policy *DialerSelectionPolicy, err error) {
@@ -27,7 +28,19 @@ func NewDialerSelectionPolicyFromGroupParam(param *config.Group) (policy *Dialer
 		return nil, fmt.Errorf("policy should be exact 1 function: got %v", len(fs))
 	}
 	f := fs[0]
+	if f.Name != string(consts.DialerSelectionPolicy_Smart) && (param.SmartPriority != "" || param.SmartDisabled != "") {
+		return nil, fmt.Errorf("smart_priority and smart_disabled require policy smart")
+	}
 	switch fName := consts.DialerSelectionPolicy(f.Name); fName {
+	case consts.DialerSelectionPolicy_Smart:
+		if f.Not || len(f.Params) != 0 {
+			return nil, fmt.Errorf("smart policy does not accept negation or arguments")
+		}
+		opts, err := parseSmartOptions(param.SmartPriority, param.SmartDisabled)
+		if err != nil {
+			return nil, err
+		}
+		return &DialerSelectionPolicy{Policy: fName, smart: opts}, nil
 	case consts.DialerSelectionPolicy_Random,
 		consts.DialerSelectionPolicy_MinAverage10Latencies,
 		consts.DialerSelectionPolicy_MinLastLatency,

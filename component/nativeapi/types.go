@@ -228,8 +228,49 @@ type GroupSelectionPair struct {
 }
 
 type GroupRuntime struct {
+	Smart     map[string]uint64        `json:"smart,omitempty"`
 	Selection GroupSelectionPair       `json:"selection"`
 	Health    []GroupHealthObservation `json:"health"`
+}
+
+type SmartDecisionBucket struct {
+	MemberID          *string  `json:"member_id"`
+	AverageResponseMs *float64 `json:"average_response_ms,omitempty"`
+	Samples           uint64   `json:"samples"`
+	UpdatedAt         *string  `json:"updated_at,omitempty"`
+	Failures          int      `json:"failures"`
+	SlowWindows       int      `json:"slow_windows"`
+	Confirmed         bool     `json:"confirmed"`
+}
+
+type SmartDecisionSite struct {
+	SiteID string               `json:"site_id"`
+	Site   string               `json:"site,omitempty"`
+	UsedAt string               `json:"used_at"`
+	TCP4   *SmartDecisionBucket `json:"tcp4,omitempty"`
+	TCP6   *SmartDecisionBucket `json:"tcp6,omitempty"`
+	UDP4   *SmartDecisionBucket `json:"udp4,omitempty"`
+	UDP6   *SmartDecisionBucket `json:"udp6,omitempty"`
+}
+
+type SmartDecisionEvent struct {
+	At           string   `json:"at"`
+	SiteID       string   `json:"site_id"`
+	Site         string   `json:"site,omitempty"`
+	Bucket       string   `json:"bucket"`
+	FromMemberID *string  `json:"from_member_id"`
+	ToMemberID   *string  `json:"to_member_id"`
+	Reason       string   `json:"reason"`
+	LatencyMs    *float64 `json:"latency_ms,omitempty"`
+	BestMs       *float64 `json:"best_ms,omitempty"`
+	SlowWindows  *int     `json:"slow_windows,omitempty"`
+	Failures     *int     `json:"failures,omitempty"`
+}
+
+type SmartDecisions struct {
+	ObservedAt string               `json:"observed_at"`
+	Sites      []SmartDecisionSite  `json:"sites"`
+	Events     []SmartDecisionEvent `json:"events"`
 }
 
 // HealthObservation is one typed per-member health sample.

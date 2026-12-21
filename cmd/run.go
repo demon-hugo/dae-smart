@@ -976,6 +976,11 @@ loop:
 		conf:         w.conf,
 	}, fastExit)
 	shutdownErr := shutdownAfterSignalWithHandoff(w.log, w.listener, w.c, control.GetDaeNetns(), fastExit, shutdownHandoff)
+	if fastExit {
+		if err := outbound.FlushSmartState(); err != nil {
+			w.log.WithError(err).Warn("Smart final snapshot failed")
+		}
+	}
 	return errors.Join(fatalRunErr, shutdownErr)
 }
 

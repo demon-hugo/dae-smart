@@ -303,7 +303,13 @@ func (o *nativeAPIOperations) executeProbe(request nativeapi.ProbeRequest) (nati
 				return
 			}
 			defer releaseTarget()
-			result.Results[row.index] = runProbeMember(ctx, row.member, request, row.transport, row.ipVersion, soMark, plane.DirectDialer(), targets)
+			if smartProbeDisabled(plane, request, row.member) {
+				result.Results[row.index] = probeUnavailableResult(row.member, request, row.transport, row.ipVersion, "member disabled by smart policy")
+				return
+			}
+			item := runProbeMember(ctx, row.member, request, row.transport, row.ipVersion, soMark, plane.DirectDialer(), targets)
+			recordSmartManualProbe(plane, request, row.member, item)
+			result.Results[row.index] = item
 		}(row)
 	}
 	wg.Wait()

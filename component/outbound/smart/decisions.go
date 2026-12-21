@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package smart
+
+import (
+	"slices"
+	"time"
+)
+
+const maxDecisionEvents = 512
+
+const (
+	ReasonConnectionFailure = "connection_failure"
+	ReasonFasterMember      = "faster_member"
+	ReasonSlowTransfer      = "slow_transfer"
+	ReasonSiteLimited       = "site_limited"
+)
+
+// Decision is one in-memory routing change or attribution event. Identities
+// are the engine's keyed hashes; SiteLabel is transient display metadata and
+// is never persisted.
+type Decision struct {
+	At          time.Time
+	SiteID      string
+	SiteLabel   string
+	Bucket      int
+	From        string
+	To          string
+	Reason      string
+	LatencyMs   float64
+	BestMs      float64
+	SlowWindows int
+	Failures    int
+}
+
+type DecisionBucket struct {
+	Present   bool
+	Node      string
+	AverageMs float64
+	Samples   uint64
+	UpdatedAt time.Time
+	Failures  int
+	Slow      int
+	Confirmed bool
+}
+
+type DecisionSite struct {
+	SiteID  string
+	Label   string
+	Used    time.Time
+	Buckets [4]DecisionBucket
+}
+
+type DecisionSnapshot struct {
+	At     time.Time
+	Sites  []DecisionSite
+	Events []Decision
+}
+
+type decisionRing struct {
+	entries [maxDecisionEvents]Decision
+	next    int
+	count   int
+}
+
+func (r *decisionRing) add(d Decision) {
+	r.entries[r.next] = d
+	r.next = (r.next + 1) % maxDecisionEvents
+	if r.count < maxDecisionEvents {
+		r.count++
+	}
+}
+
+func (e *Engine) recordDecision(d Decision) {
+	if d.At.IsZero() {
+		d.At = e.now()
+	}
+	if e.decisions == nil {
+		e.decisions = new(decisionRing)
+	}
+	e.decisions.add(d)
+}
+
+// NodeTag returns the keyed node identity used inside Tickets and Decisions.
+func (e *Engine) NodeTag(candidateID string) string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.hash("node", candidateID)
+}
+
+// Decisions returns a bounded copy of current site views and recent events.
+// A bucket outside 0..3 disables filtering. Access under the engine lock means
+// no internal pointers escape and eviction cannot alias a returned record.
+func (e *Engine) Decisions(bucket, siteLimit, eventLimit int) DecisionSnapshot {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := e.now()
+	snap := DecisionSnapshot{At: now}
+	validFilter := validBucket(bucket)
+	if siteLimit > 0 {
+		views := make([]DecisionSite, 0, len(e.sites))
+		for id, s := range e.sites {
+			view := DecisionSite{SiteID: id, Label: s.label, Used: s.Used}
+			present := false
+			for b := 0; b < 4; b++ {
+				if validFilter && b != bucket {
+					continue
+				}
+				nodeID := s.selected(b)
+				if nodeID == "" {
+					continue
+				}
+				r := s.Nodes[nodeID]
+				active := nodeID == s.Exceptions[b] || (r != nil && (r.Real[b].Count > 0 || r.Fails[b] > 0 || s.Slow[b] > 0))
+				if !active {
+					continue
+				}
+				bv := DecisionBucket{Present: true, Node: nodeID, Confirmed: s.Confirmed, Slow: s.Slow[b]}
+				if r != nil {
+					bv.AverageMs = r.Real[b].Value
+					bv.Samples = r.Real[b].Count
+					bv.UpdatedAt = r.Real[b].At
+					bv.Failures = r.Fails[b]
+				}
+				view.Buckets[b] = bv
+				present = true
+			}
+			if present {
+				views = append(views, view)
+			}
+		}
+		slices.SortFunc(views, func(a, b DecisionSite) int {
+			if !a.Used.Equal(b.Used) {
+				if a.Used.After(b.Used) {
+					return -1
+				}
+				return 1
+			}
+			if a.SiteID < b.SiteID {
+				return -1
+			}
+			if a.SiteID > b.SiteID {
+				return 1
+			}
+			return 0
+		})
+		if len(views) > siteLimit {
+			views = views[:siteLimit]
+		}
+		snap.Sites = views
+	}
+	if eventLimit > 0 && e.decisions != nil && e.decisions.count > 0 {
+		if eventLimit > maxDecisionEvents {
+			eventLimit = maxDecisionEvents
+		}
+		events := make([]Decision, 0, min(eventLimit, e.decisions.count))
+		for i := 0; i < e.decisions.count && len(events) < eventLimit; i++ {
+			idx := (e.decisions.next - 1 - i + maxDecisionEvents*4) % maxDecisionEvents
+			d := e.decisions.entries[idx]
+			if validFilter && d.Bucket != bucket {
+				continue
+			}
+			events = append(events, d)
+		}
+		snap.Events = events
+	}
+	return snap
+}

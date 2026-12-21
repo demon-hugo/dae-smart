@@ -102,6 +102,8 @@ type Dialer struct {
 	cancel        context.CancelFunc
 
 	checkActivated bool
+	smartScheduled atomic.Bool
+	smartFullCheck atomic.Int64
 
 	httpClients  map[string]*http.Client
 	httpClientMu sync.Mutex
@@ -573,7 +575,7 @@ func (d *Dialer) HealthSnapshot() DialerHealthSnapshot {
 			Alive:            collection.Alive.Load(),
 			MovingAverage:    collection.MovingAverage,
 			Latencies:        collection.Latencies10.Snapshot(),
-			LastProbe:        collection.LastProbe,
+			LastProbe:        collection.probeSnapshot(),
 			FailCount:        d.failCount[idx],
 			TrafficFailCount: d.trafficFailCount[idx].Load(),
 		}
@@ -622,7 +624,7 @@ func (d *Dialer) RestoreHealthSnapshot(snapshot DialerHealthSnapshot) {
 		collection.Alive.Store(s.Alive)
 		collection.MovingAverage = s.MovingAverage
 		collection.Latencies10.Restore(s.Latencies)
-		collection.LastProbe = s.LastProbe
+		collection.publishProbe(s.LastProbe)
 		d.failCount[idx] = s.FailCount
 		d.trafficFailCount[idx].Store(s.TrafficFailCount)
 		if !s.Alive {

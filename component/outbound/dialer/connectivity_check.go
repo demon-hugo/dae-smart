@@ -181,7 +181,7 @@ type collection struct {
 	AliveDialerSetSet AliveDialerSetSet
 	Latencies10       *LatenciesN
 	MovingAverage     time.Duration
-	LastProbe         DialerProbeObservationSnapshot
+	lastProbe         atomic.Pointer[DialerProbeObservationSnapshot]
 	Alive             atomic.Bool
 }
 
@@ -202,6 +202,16 @@ func (d *Dialer) MustGetAlive(typ *NetworkType) bool {
 	return d.mustGetCollection(typ).Alive.Load()
 }
 
+// AliveAndProbeRef resolves the collection once for Smart's candidate scan.
+// The returned snapshot pointer is immutable and can be cached by callers.
+func (d *Dialer) AliveAndProbeRef(typ *NetworkType) (bool, *DialerProbeObservationSnapshot) {
+	if d == nil || typ == nil {
+		return false, nil
+	}
+	c := d.mustGetCollection(typ)
+	return c.Alive.Load(), c.lastProbe.Load()
+}
+
 // dnsBorrowedLatencyV4/V6 are immutable singletons for the data-UDP latency
 // borrow: allocating a fresh NetworkType per notification served nothing.
 var (
@@ -219,17 +229,26 @@ var (
 	}
 )
 
+// Probe snapshots are immutable after publication. Smart scans many
+// candidates per cold site, but probes change only on checks and reload.
+func (c *collection) probeSnapshot() DialerProbeObservationSnapshot {
+	if c != nil {
+		if snapshot := c.lastProbe.Load(); snapshot != nil {
+			return *snapshot
+		}
+	}
+	return DialerProbeObservationSnapshot{}
+}
+
+func (c *collection) publishProbe(snapshot DialerProbeObservationSnapshot) {
+	c.lastProbe.Store(&snapshot)
+}
+
 func (d *Dialer) SnapshotLastProbe(typ *NetworkType) DialerProbeObservationSnapshot {
 	if d == nil || typ == nil {
 		return DialerProbeObservationSnapshot{}
 	}
-	d.collectionFineMu.RLock()
-	defer d.collectionFineMu.RUnlock()
-	collection := d.mustGetCollection(typ)
-	if collection == nil {
-		return DialerProbeObservationSnapshot{}
-	}
-	return collection.LastProbe
+	return d.mustGetCollection(typ).probeSnapshot()
 }
 
 type collectionUpdate struct {
@@ -895,7 +914,12 @@ func (d *Dialer) aliveBackground() {
 	// A Timer's channel never changes across Reset, so capturing it once keeps
 	// the select below off d.ticker, which RetireForEstablishedFlows clears
 	// concurrently when a reload retires this dialer.
-	tickerC := d.ticker.C
+	periodicTickerC := d.ticker.C
+	tickerC := periodicTickerC
+	if d.smartScheduled.Load() {
+		d.ticker.Stop()
+		tickerC = nil
+	}
 	d.tickerMu.Unlock()
 	defer func() {
 		d.tickerMu.Lock()
@@ -926,6 +950,9 @@ func (d *Dialer) aliveBackground() {
 		// periodic ticker is left untouched so the regular schedule is not disrupted.
 		var checkFamily consts.L4ProtoStr
 		var cycleRes *cycleResult
+		if !d.smartScheduled.Load() {
+			tickerC = periodicTickerC
+		}
 		select {
 		case <-d.ctx.Done():
 			return
@@ -937,6 +964,9 @@ func (d *Dialer) aliveBackground() {
 			checkFamily = consts.L4ProtoStr_TCP
 		}
 
+		if checkFamily == "" {
+			d.smartFullCheck.Store(time.Now().UnixNano())
+		}
 		d.TcpCheckOptionRaw.Reset()
 		d.CheckDnsOptionRaw.Reset()
 
@@ -973,8 +1003,12 @@ func (d *Dialer) aliveBackground() {
 			d.NotifyPeriodicCheckResultForType(udp4CheckDnsOpt.networkType, cycleRes.udpSuccess, cycleRes.udpFailure && !cycleRes.udpSuccess)
 		}
 
+		if checkFamily == "" {
+			d.smartFullCheck.Store(time.Now().UnixNano())
+		}
+
 		// Targeted checks don't disturb the periodic timer — only full checks do.
-		if checkFamily != "" {
+		if checkFamily != "" || d.smartScheduled.Load() {
 			continue
 		}
 
@@ -1464,13 +1498,13 @@ func (d *Dialer) check(opts *CheckOption, isResuscitation bool, cycle *cycleResu
 	case ok && err == nil:
 		d.collectionFineMu.Lock()
 		collection := d.mustGetCollection(opts.networkType)
-		collection.LastProbe = DialerProbeObservationSnapshot{
+		collection.publishProbe(DialerProbeObservationSnapshot{
 			CheckedAt:  checkedAt,
 			Alive:      true,
 			Latency:    bestLatency,
 			HasLatency: true,
 			Message:    FormatLatencyMessage(&LatencyProbeResult{Alive: true, Latency: bestLatency}),
-		}
+		})
 		d.collectionFineMu.Unlock()
 
 		// Success: update latency and mark alive.
@@ -1502,11 +1536,11 @@ func (d *Dialer) check(opts *CheckOption, isResuscitation bool, cycle *cycleResu
 	case err != nil && !d.isLifecycleTeardownError(err) && !stderrors.Is(err, errCheckOptionUnavailable):
 		d.collectionFineMu.Lock()
 		collection := d.mustGetCollection(opts.networkType)
-		collection.LastProbe = DialerProbeObservationSnapshot{
+		collection.publishProbe(DialerProbeObservationSnapshot{
 			CheckedAt: checkedAt,
 			Alive:     false,
 			Message:   err.Error(),
-		}
+		})
 		d.collectionFineMu.Unlock()
 
 		// Failure: mark unavailable only if there's an actual error. Teardown
