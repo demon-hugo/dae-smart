@@ -66,6 +66,19 @@ func resetActiveControlPlanePublicationForTest(t *testing.T) {
 	})
 }
 
+func TestSetOnPublishedRunsChainedCallbacksOnce(t *testing.T) {
+	resetActiveControlPlanePublicationForTest(t)
+	plane := &ControlPlane{}
+	var order []int
+	plane.SetOnPublished(func() { order = append(order, 1) })
+	plane.SetOnPublished(func() { order = append(order, 2) })
+	plane.PublishActiveDebugState()
+	plane.PublishActiveDebugState()
+	if len(order) != 2 || order[0] != 1 || order[1] != 2 {
+		t.Fatalf("published callbacks = %v, want [1 2]", order)
+	}
+}
+
 func TestActiveDNSControllerReleasesGateOnPanic(t *testing.T) {
 	resetActiveControlPlanePublicationForTest(t)
 

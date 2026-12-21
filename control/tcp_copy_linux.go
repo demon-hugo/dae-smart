@@ -155,7 +155,6 @@ func relaySmartTCP(ctx context.Context, dst, src *net.TCPConn, record, onActive 
 			if nw > 0 {
 				if up != nil {
 					up.observation.sentAt(time.Now())
-					up = nil
 				}
 				written += nw
 				record(int64(nw))
@@ -166,16 +165,19 @@ func relaySmartTCP(ctx context.Context, dst, src *net.TCPConn, record, onActive 
 				if ew == nil {
 					ew = io.ErrShortWrite
 				}
+				if up != nil {
+					up.observation.failedWrite(ew)
+				}
 				return int64(written), ew
 			}
 		}
 		if err != nil {
 			smartRelayBuffers.Put(buf)
-			if err == io.EOF {
-				return int64(written), nil
+			if down != nil {
+				down.observation.failedRead(err)
 			}
-			if down != nil && smartPeerError(err) {
-				down.observation.failed()
+			if stderrors.Is(err, io.EOF) {
+				return int64(written), nil
 			}
 			return int64(written), err
 		}
@@ -262,8 +264,8 @@ func relaySpliceObserved(ctx context.Context, dst, src *net.TCPConn, record, onA
 					if down.transferDone.Load() {
 						down = nil
 					}
-				} else if err != io.EOF && smartPeerError(err) {
-					down.observation.failed()
+				} else if err != nil {
+					down.observation.failedRead(err)
 				}
 			}
 			if n > 0 {
@@ -285,7 +287,6 @@ func relaySpliceObserved(ctx context.Context, dst, src *net.TCPConn, record, onA
 		if n > 0 {
 			if up != nil {
 				up.observation.sentAt(time.Now())
-				up = nil
 			}
 			inPipe -= n
 			pipe.data -= n
@@ -294,9 +295,15 @@ func relaySpliceObserved(ctx context.Context, dst, src *net.TCPConn, record, onA
 			onActive(int64(n))
 		}
 		if err != nil {
+			if up != nil {
+				up.observation.failedWrite(err)
+			}
 			return written, err
 		}
 		if n == 0 {
+			if up != nil {
+				up.observation.failedWrite(io.ErrShortWrite)
+			}
 			return written, io.ErrShortWrite
 		}
 	}

@@ -80,11 +80,36 @@ func (e *Engine) recordDecision(d Decision) {
 	e.decisions.add(d)
 }
 
+// ResetDecisionEvents clears only the transient in-memory event ring. Site
+// views and learned state stay intact for the next published generation.
+func (e *Engine) ResetDecisionEvents() {
+	e.mu.Lock()
+	e.decisions = nil
+	e.mu.Unlock()
+}
+
 // NodeTag returns the keyed node identity used inside Tickets and Decisions.
 func (e *Engine) NodeTag(candidateID string) string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.hash("node", candidateID)
+}
+
+// selectedAt reports the effective bucket selection without mutating state.
+func (s *site) selectedAt(b int, now time.Time) string {
+	if s == nil {
+		return ""
+	}
+	if s.selectionActive(b, now) {
+		return s.selected(b)
+	}
+	if s.confirmed[b] != "" && now.Before(s.ConfirmedUntil[b]) {
+		return s.confirmed[b]
+	}
+	if !s.Confirmed && now.Before(s.Until) {
+		return s.Preferred
+	}
+	return s.Preferred
 }
 
 // Decisions returns a bounded copy of current site views and recent events.
@@ -99,13 +124,16 @@ func (e *Engine) Decisions(bucket, siteLimit, eventLimit int) DecisionSnapshot {
 	if siteLimit > 0 {
 		views := make([]DecisionSite, 0, len(e.sites))
 		for id, s := range e.sites {
+			if !now.Before(s.Until) {
+				continue
+			}
 			view := DecisionSite{SiteID: id, Label: s.label, Used: s.Used}
 			present := false
 			for b := 0; b < 4; b++ {
 				if validFilter && b != bucket {
 					continue
 				}
-				nodeID := s.selected(b)
+				nodeID := s.selectedAt(b, now)
 				if nodeID == "" {
 					continue
 				}
@@ -114,7 +142,8 @@ func (e *Engine) Decisions(bucket, siteLimit, eventLimit int) DecisionSnapshot {
 				if !active {
 					continue
 				}
-				bv := DecisionBucket{Present: true, Node: nodeID, Confirmed: s.Confirmed, Slow: s.Slow[b]}
+				confirmed := s.confirmed[b] != "" && s.confirmed[b] == nodeID && now.Before(s.ConfirmedUntil[b])
+				bv := DecisionBucket{Present: true, Node: nodeID, Confirmed: confirmed, Slow: s.Slow[b]}
 				if r != nil {
 					bv.AverageMs = r.Real[b].Value
 					bv.Samples = r.Real[b].Count

@@ -171,6 +171,9 @@ func (a *udpWriteBatchAggregator) flush() {
 	a.ue.armWriteDeadline(now)
 	smartObs := a.ue.smartObservation
 	smartSend := smartObs != nil && !smartObs.finished.Load() && !smartObs.sentOnce.Load()
+	if smartSend {
+		smartObs.beginWrite(now)
+	}
 	bw, ok := a.ue.conn.(netproxy.PacketBatchWriter)
 	if !ok {
 		// The aggregator is only installed on batched transports; this is a
@@ -247,7 +250,7 @@ func (a *udpWriteBatchAggregator) reportFlushFailure(err error) {
 	if a.ue == nil || err == nil {
 		return
 	}
-	if a.ue.smartObservation != nil && smartPeerError(err) {
+	if a.ue.smartObservation != nil && smartPeerError(err) && !a.ue.toleratesWriteError(err) {
 		a.ue.smartObservation.failed()
 	}
 	if werr := a.ue.handleWriteError(err); werr != nil {

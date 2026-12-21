@@ -196,6 +196,11 @@ type udpEndpointRebuildError struct {
 func (e *udpEndpointRebuildError) Error() string { return e.err.Error() }
 func (e *udpEndpointRebuildError) Unwrap() error { return e.err }
 
+func isUdpEndpointRebuildError(err error) bool {
+	var rebuild *udpEndpointRebuildError
+	return stderrors.As(err, &rebuild)
+}
+
 // takeUdpEndpointRebuildPin returns the pin carried by err once, or nil.
 func takeUdpEndpointRebuildPin(err error) func() {
 	var rebuild *udpEndpointRebuildError
@@ -295,7 +300,9 @@ func effectiveUdpEndpointNatTimeout(d *dialer.Dialer, requested time.Duration) t
 	return proxyBackedUdpNatTimeout(requested)
 }
 
-func isTransientLocalUdpDialCreateError(err error) bool {
+// isLocalResourceError recognizes host-side resource pressure that must not
+// be attributed to a remote node or ended Smart observation.
+func isLocalResourceError(err error) bool {
 	if err == nil {
 		return false
 	}
@@ -304,12 +311,18 @@ func isTransientLocalUdpDialCreateError(err error) bool {
 		stderrors.Is(err, syscall.EAGAIN) ||
 		stderrors.Is(err, syscall.ENOBUFS) ||
 		stderrors.Is(err, syscall.EMFILE) ||
-		stderrors.Is(err, syscall.ENFILE) {
+		stderrors.Is(err, syscall.ENFILE) ||
+		stderrors.Is(err, syscall.ENOMEM) {
 		return true
 	}
 	errStr := strings.ToLower(err.Error())
 	return strings.Contains(errStr, "bind: address already in use") ||
-		strings.Contains(errStr, "cannot assign requested address")
+		strings.Contains(errStr, "cannot assign requested address") ||
+		strings.Contains(errStr, "resource temporarily unavailable")
+}
+
+func isTransientLocalUdpDialCreateError(err error) bool {
+	return isLocalResourceError(err)
 }
 
 func udpEndpointIgnoresDialerHealth(ue *UdpEndpoint) bool {
@@ -723,9 +736,15 @@ func (ue *UdpEndpoint) WriteTo(b []byte, addr string) (int, error) {
 	// for performance. Write errors will mark the endpoint dead for cleanup.
 	smartObs := ue.smartObservation
 	smartSend := smartObs != nil && !smartObs.finished.Load() && !smartObs.sentOnce.Load()
+	if smartObs != nil {
+		smartObs.beginWrite(now)
+	}
 	n, err := ue.conn.WriteTo(b, addr)
 	if err != nil {
-		if smartObs != nil && smartPeerError(err) {
+		// Classify before touching the observer: tolerated transient/local
+		// failures keep first-response observation open, while hard failures
+		// must be recorded before handleWriteError retires and closes it.
+		if smartObs != nil && smartPeerError(err) && !ue.toleratesWriteError(err) {
 			smartObs.failed()
 		}
 		return n, ue.handleWriteError(err)
@@ -769,6 +788,22 @@ func (ue *UdpEndpoint) WriteTo(b []byte, addr string) (int, error) {
 // TransportDone / read-loop EOF for the transport, the armed write deadline
 // (non-QUIC transports) for a transport that stopped draining, and the
 // bidirectional-silence rebuild check for a reaped remote session.
+func (ue *UdpEndpoint) toleratesWriteError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if ue != nil && ue.dead.Load() {
+		return false
+	}
+	if ue != nil && ue.isConnectionRefused(err) {
+		return false
+	}
+	if stderrors.Is(err, net.ErrClosed) || stderrors.Is(err, os.ErrDeadlineExceeded) {
+		return false
+	}
+	return true
+}
+
 func (ue *UdpEndpoint) handleWriteError(err error) error {
 	// Close marks the endpoint dead before synchronously flushing its batch.
 	// A flush error on that stack must not re-enter Close's sync.Once.

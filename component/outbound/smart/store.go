@@ -165,6 +165,14 @@ func (e *Engine) Open(dir, group string) error {
 		if !digestID(id) || s == nil || !digestID(s.Preferred) || len(s.Nodes) > 8 || s.Until.After(now.Add(siteTTL)) {
 			return fail(errors.New("invalid smart site state"))
 		}
+		for b := 0; b < 4; b++ {
+			if s.Exceptions[b] != "" && !digestID(s.Exceptions[b]) {
+				return fail(errors.New("invalid smart site exception"))
+			}
+			if !s.ConfirmedUntil[b].IsZero() && s.ConfirmedUntil[b].After(now.Add(siteTTL)) {
+				return fail(errors.New("invalid smart confirmation expiry"))
+			}
+		}
 		for nid, r := range s.Nodes {
 			if !digestID(nid) || r == nil {
 				return fail(errors.New("invalid smart site node"))
@@ -196,6 +204,9 @@ func (e *Engine) Open(dir, group string) error {
 	if e.sites == nil {
 		e.sites = map[string]*site{}
 	}
+	for _, s := range e.sites {
+		e.initLoadedSite(s, now)
+	}
 	// Rebuild transient links from the last-use times in existing snapshots.
 	for _, id := range slices.SortedFunc(maps.Keys(e.sites), func(a, b string) int {
 		return e.sites[a].Used.Compare(e.sites[b].Used)
@@ -209,6 +220,94 @@ func (e *Engine) Open(dir, group string) error {
 	return nil
 }
 func digestID(s string) bool { v, err := hex.DecodeString(s); return err == nil && len(v) == 32 }
+
+// initLoadedSite restores per-bucket confirmation metadata. New snapshots
+// persist confirmed members in Exceptions with their own ConfirmedUntil
+// deadlines. Legacy snapshots only have the shared lease and records, so infer
+// confirmation from an actually successful bucket sample and never fabricate
+// confirmations for unused buckets.
+func (e *Engine) initLoadedSite(s *site, now time.Time) {
+	e.sequence++
+	s.Seq = e.sequence
+	s.seq = [4]uint64{}
+	for b := range s.seq {
+		s.seq[b] = e.sequence
+	}
+	s.confirmed = [4]string{}
+	s.candidateUntil = [4]time.Time{}
+	s.recent = [4]leaseHint{}
+	s.slowAt = [4]time.Time{}
+	newFormat := false
+	for b := 0; b < 4; b++ {
+		if !s.ConfirmedUntil[b].IsZero() {
+			newFormat = true
+			break
+		}
+	}
+	if newFormat {
+		for b := 0; b < 4; b++ {
+			nodeID := s.Exceptions[b]
+			if s.ConfirmedUntil[b].After(now) && nodeID != "" && digestID(nodeID) {
+				s.confirmed[b] = nodeID
+				s.Exceptions[b] = nodeID
+			} else {
+				s.ConfirmedUntil[b] = time.Time{}
+				s.Exceptions[b] = ""
+			}
+			if s.confirmed[b] == "" {
+				s.Exceptions[b] = ""
+			}
+		}
+	} else {
+		oldExceptions := s.Exceptions
+		oldPreferred := s.Preferred
+		s.Exceptions = [4]string{}
+		for b := 0; b < 4; b++ {
+			cand := oldExceptions[b]
+			if cand == "" {
+				cand = oldPreferred
+			}
+			if cand == "" {
+				continue
+			}
+			if r := s.Nodes[cand]; r != nil && r.Real[b].Count > 0 && s.Until.After(now) {
+				s.confirmed[b] = cand
+				s.ConfirmedUntil[b] = s.Until
+			}
+		}
+	}
+	first := ""
+	preferredOK := false
+	for b := 0; b < 4; b++ {
+		if s.confirmed[b] != "" && s.ConfirmedUntil[b].After(now) {
+			s.Exceptions[b] = s.confirmed[b]
+			if first == "" {
+				first = s.confirmed[b]
+			}
+			if s.confirmed[b] == s.Preferred {
+				preferredOK = true
+			}
+		} else {
+			s.confirmed[b] = ""
+			s.ConfirmedUntil[b] = time.Time{}
+			s.Exceptions[b] = ""
+		}
+	}
+	if first == "" {
+		s.Confirmed = false
+		s.preferredConfirmed = false
+		// Unknown legacy confirmation falls back to a short provisional lease.
+		if maxUntil := now.Add(10 * time.Second); s.Until.After(maxUntil) {
+			s.Until = maxUntil
+		}
+		return
+	}
+	s.Confirmed = true
+	s.preferredConfirmed = true
+	if !preferredOK {
+		s.Preferred = first
+	}
+}
 
 // Save serializes writers, then atomically replaces a bounded authenticated
 // snapshot. Transient failure windows and unconfirmed leases are excluded.
@@ -231,15 +330,42 @@ func (e *Engine) Save() error {
 		snap.Nodes[id] = &copy
 	}
 	for id, s := range e.sites {
-		if !now.Before(s.Until) || !s.Confirmed {
+		if !s.Confirmed || !now.Before(s.Until) {
 			continue
 		}
 		copy := *s
 		copy.entry = nil
 		copy.Seq = 0
+		copy.seq = [4]uint64{}
 		copy.Slow = [4]int{}
 		copy.SlowWindow = [4]int64{}
 		copy.SwitchAt = [4]time.Time{}
+		copy.slowAt = [4]time.Time{}
+		copy.candidateUntil = [4]time.Time{}
+		copy.recent = [4]leaseHint{}
+		copy.ConfirmedUntil = [4]time.Time{}
+		copy.Exceptions = [4]string{}
+		firstConfirmed := ""
+		preferredConfirmed := false
+		for b := 0; b < 4; b++ {
+			if s.confirmed[b] == "" || !now.Before(s.ConfirmedUntil[b]) {
+				continue
+			}
+			copy.ConfirmedUntil[b] = s.ConfirmedUntil[b]
+			copy.Exceptions[b] = s.confirmed[b]
+			if firstConfirmed == "" {
+				firstConfirmed = s.confirmed[b]
+			}
+			if s.confirmed[b] == s.Preferred {
+				preferredConfirmed = true
+			}
+		}
+		if firstConfirmed == "" {
+			continue
+		}
+		if !preferredConfirmed {
+			copy.Preferred = firstConfirmed
+		}
 		copy.Nodes = map[string]*record{}
 		for nid, r := range s.Nodes {
 			v := *r

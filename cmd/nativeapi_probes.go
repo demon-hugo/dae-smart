@@ -22,6 +22,7 @@ import (
 
 	"github.com/daeuniverse/dae/common"
 	"github.com/daeuniverse/dae/component/nativeapi"
+	"github.com/daeuniverse/dae/component/outbound"
 	"github.com/daeuniverse/dae/component/outbound/dialer"
 	"github.com/daeuniverse/dae/config"
 	"github.com/daeuniverse/dae/control"
@@ -367,40 +368,83 @@ func safeProbeError(err error) *nativeapi.SafeError {
 type probeMember struct {
 	id     string
 	dialer *dialer.Dialer
+	group  *outbound.DialerGroup
+	index  int
 }
 
-func probeMembers(plane *control.ControlPlane, request nativeapi.ProbeRequest) ([]probeMember, error) {
-	nodeMap := make(map[string]*dialer.Dialer)
-	for _, item := range plane.EgressDialers() {
-		if property := item.Property(); property != nil {
-			nodeMap[nodeIDOf(property)] = item
-		}
+// probeNodeMember returns the dialer instance a single-node probe should use.
+// Cloned instances can carry identical node metadata while belonging to groups
+// with different check URLs, so pick the first group in generation order and
+// keep its group/index with the member. That makes the probe target, the dialed
+// instance, and Smart scoring agree on one group.
+func probeNodeMember(plane *control.ControlPlane, nodeID string) (probeMember, bool) {
+	if plane == nil {
+		return probeMember{}, false
 	}
-	if request.Target.Type == "node" {
-		item, ok := nodeMap[request.Target.NodeID]
-		if !ok {
-			return nil, fmt.Errorf("node not found")
-		}
-		return []probeMember{{id: request.Target.NodeID, dialer: item}}, nil
-	}
-
-	groupDialers := make(map[string][]*dialer.Dialer)
 	for _, group := range plane.OutboundGroups() {
 		if group == nil {
 			continue
 		}
-		groupDialers[groupIDOf(group.Name)] = group.Dialers
+		for i, item := range group.Dialers {
+			if item == nil {
+				continue
+			}
+			if property := item.Property(); property != nil && nodeIDOf(property) == nodeID {
+				return probeMember{id: nodeID, dialer: item, group: group, index: i}, true
+			}
+		}
+	}
+	// Nodes no group selects still appear in the egress runtime and remain
+	// probeable through their node ID.
+	for _, item := range plane.EgressDialers() {
+		if item == nil {
+			continue
+		}
+		if property := item.Property(); property != nil && nodeIDOf(property) == nodeID {
+			return probeMember{id: nodeID, dialer: item}, true
+		}
+	}
+	return probeMember{}, false
+}
+
+func probeMembers(plane *control.ControlPlane, request nativeapi.ProbeRequest) ([]probeMember, error) {
+	if request.Target.Type == "node" {
+		member, ok := probeNodeMember(plane, request.Target.NodeID)
+		if !ok {
+			return nil, fmt.Errorf("node not found")
+		}
+		return []probeMember{member}, nil
+	}
+
+	groups := make(map[string]*outbound.DialerGroup)
+	if plane != nil {
+		for _, group := range plane.OutboundGroups() {
+			if group == nil {
+				continue
+			}
+			groups[groupIDOf(group.Name)] = group
+		}
 	}
 	targetGroupID := request.Target.GroupID
-	targetDialers, ok := groupDialers[targetGroupID]
+	targetGroup, ok := groups[targetGroupID]
 	if !ok {
 		return nil, fmt.Errorf("group not found")
 	}
-	targetByID := make(map[string]*dialer.Dialer, len(targetDialers))
-	for _, item := range targetDialers {
-		if property := item.Property(); property != nil {
-			targetByID[nodeIDOf(property)] = item
+	targetDialers := targetGroup.Dialers
+	targetByID := make(map[string]probeMember, len(targetDialers))
+	for i, item := range targetDialers {
+		if item == nil {
+			continue
 		}
+		property := item.Property()
+		if property == nil {
+			continue
+		}
+		id := nodeIDOf(property)
+		if _, exists := targetByID[id]; exists {
+			continue
+		}
+		targetByID[id] = probeMember{id: id, dialer: item, group: targetGroup, index: i}
 	}
 
 	var selected []string
@@ -413,7 +457,10 @@ func probeMembers(plane *control.ControlPlane, request nativeapi.ProbeRequest) (
 	seen := map[string]struct{}{}
 	members := make([]probeMember, 0, len(selected))
 	addDialers := func() {
-		for _, item := range targetDialers {
+		for i, item := range targetDialers {
+			if item == nil {
+				continue
+			}
 			property := item.Property()
 			if property == nil {
 				continue
@@ -423,7 +470,7 @@ func probeMembers(plane *control.ControlPlane, request nativeapi.ProbeRequest) (
 				continue
 			}
 			seen[id] = struct{}{}
-			members = append(members, probeMember{id: id, dialer: item})
+			members = append(members, probeMember{id: id, dialer: item, group: targetGroup, index: i})
 		}
 	}
 	for _, value := range selected {
@@ -442,7 +489,7 @@ func probeMembers(plane *control.ControlPlane, request nativeapi.ProbeRequest) (
 			continue
 		}
 		seen[value] = struct{}{}
-		members = append(members, probeMember{id: value, dialer: item})
+		members = append(members, item)
 	}
 	sort.Slice(members, func(i, j int) bool { return members[i].id < members[j].id })
 	if len(members) > probeMaxMembersPerJob {
@@ -622,16 +669,11 @@ func probeGroupFor(active *runtimeGeneration, plane *control.ControlPlane, reque
 		}
 		return nil
 	}
-	if request.Target.Type == "node" && plane != nil {
-		for _, group := range plane.OutboundGroups() {
-			if group == nil {
-				continue
-			}
-			for _, item := range group.Dialers {
-				if property := item.Property(); property != nil && nodeIDOf(property) == request.Target.NodeID {
-					return byName(group.Name)
-				}
-			}
+	if request.Target.Type == "node" {
+		// Resolve through the same owning-group choice probeMembers uses, so a
+		// cloned or shared node's target URL cannot come from another group.
+		if member, ok := probeNodeMember(plane, request.Target.NodeID); ok && member.group != nil {
+			return byName(member.group.Name)
 		}
 	}
 	return nil

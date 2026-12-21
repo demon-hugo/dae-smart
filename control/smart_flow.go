@@ -5,7 +5,10 @@ package control
 
 import (
 	"context"
+	stderrors "errors"
+	"io"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,7 +19,7 @@ import (
 )
 
 func smartPeerError(err error) bool {
-	return err != nil && !commonerrors.IsCanceledOrClosed(err) && !ingressResourceExhausted(err) &&
+	return err != nil && !commonerrors.IsCanceledOrClosed(err) && !isLocalResourceError(err) &&
 		!commonerrors.IsNetworkUnreachable(err) && !commonerrors.IsAddressNotSuitable(err)
 }
 
@@ -33,6 +36,7 @@ type smartFlow struct {
 	ticket                smartObservationSink
 	ctx                   context.Context
 	start                 time.Time
+	writeStart            time.Time
 	sent, replied, closed bool
 	pending               time.Time
 	// Protected exclusively by smartDeadlineQueue.mu.
@@ -40,7 +44,7 @@ type smartFlow struct {
 	prev, next *smartFlow
 }
 
-func (s *smartFlow) init(ctx context.Context, t *smart.Ticket, start time.Time) {
+func (s *smartFlow) init(ctx context.Context, t smartObservationSink, start time.Time) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -57,13 +61,47 @@ type smartUdpEndpoint struct {
 	flow     smartFlow
 }
 
-func allocUdpEndpoint(ctx context.Context, t *smart.Ticket) (*UdpEndpoint, *smartFlow) {
+func allocUdpEndpoint(ctx context.Context, t smartObservationSink) (*UdpEndpoint, *smartFlow) {
 	if t == nil {
 		return &UdpEndpoint{}, nil
 	}
 	combined := &smartUdpEndpoint{}
 	combined.flow.init(ctx, t, time.Time{})
 	return &combined.endpoint, &combined.flow
+}
+
+// suppressedSmartTicket records missing samples for feedback that cannot be
+// attributed to a bucket, while suppressing Response/Failure/Silence/Transfer
+// samples that would otherwise pollute the wrong bucket.
+type suppressedSmartTicket struct {
+	ticket *smart.Ticket
+}
+
+func (s suppressedSmartTicket) Transfer(time.Duration) {}
+func (s suppressedSmartTicket) Response(time.Duration) {}
+func (s suppressedSmartTicket) Failure()               {}
+func (s suppressedSmartTicket) Silent()                {}
+func (s suppressedSmartTicket) Missing(reason string) {
+	if s.ticket != nil {
+		s.ticket.Missing(reason)
+	}
+}
+
+// beginWrite publishes the start of a first datagram write before the
+// transport call. Replies delivered before this point (for example a queued
+// datagram drained synchronously during receiver registration) cannot belong
+// to the write and are discarded.
+func (s *smartFlow) beginWrite(at time.Time) {
+	if s == nil || s.finished.Load() || s.sentOnce.Load() {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.sent || s.replied {
+		return
+	}
+	s.pending = time.Time{}
+	s.writeStart = at
 }
 
 func (s *smartFlow) sentAt(at time.Time) {
@@ -80,8 +118,11 @@ func (s *smartFlow) sentAt(at time.Time) {
 	if s.start.IsZero() {
 		s.start = at
 	}
-	if !s.pending.IsZero() {
-		s.respondLocked(s.pending)
+	pending := s.pending
+	s.pending = time.Time{}
+	s.writeStart = time.Time{}
+	if !pending.IsZero() && !pending.Before(s.start) {
+		s.respondLocked(pending)
 		return
 	}
 	smartSilenceDeadlines.add(s)
@@ -102,9 +143,19 @@ func (s *smartFlow) response(at time.Time) {
 		return
 	}
 	if !s.sent && s.start.IsZero() {
-		if s.pending.IsZero() {
+		// Replies that predate the active write attempt cannot confirm it.
+		if !s.writeStart.IsZero() && at.Before(s.writeStart) {
+			return
+		}
+		if s.pending.IsZero() || at.Before(s.pending) {
 			s.pending = at
 		}
+		return
+	}
+	// A reply timestamped before the active send cannot confirm it even when
+	// the observer call itself is delayed until after sentAt. Replies captured
+	// while the write is in flight still carry a timestamp >= start.
+	if !s.start.IsZero() && at.Before(s.start) {
 		return
 	}
 	s.respondLocked(at)
@@ -125,10 +176,7 @@ func (s *smartFlow) close() {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.stopSilenceLocked()
-	s.closed = true
-	s.closedFlow.Store(true)
-	s.finished.Store(true)
+	s.closeLocked()
 }
 
 // Expose only Conn. Linux splice observes its own reads and writes explicitly.
@@ -170,8 +218,9 @@ func (c *smartTCPConn) Read(b []byte) (int, error) {
 	n, err := c.Conn.Read(b)
 	if n > 0 {
 		c.download(before, time.Now(), n)
-	} else if smartPeerError(err) {
-		c.observation.failed()
+	}
+	if err != nil {
+		c.observation.failedRead(err)
 	}
 	return n, err
 }
@@ -224,13 +273,23 @@ func (c *smartTCPConn) download(before, after time.Time, n int) {
 }
 
 func (c *smartTCPConn) Write(b []byte) (int, error) {
-	if c.observation == nil || c.observation.finished.Load() || c.observation.sentOnce.Load() {
+	obs := c.observation
+	if obs == nil || obs.finished.Load() {
 		return c.Conn.Write(b)
 	}
-	at := time.Now()
+	firstSend := !obs.sentOnce.Load()
+	var at time.Time
+	if firstSend {
+		at = time.Now()
+	}
 	n, err := c.Conn.Write(b)
-	if n > 0 {
-		c.observation.sentAt(at)
+	if n > 0 && firstSend {
+		obs.sentAt(at)
+	}
+	if err != nil {
+		obs.failedWrite(err)
+	} else if n < len(b) {
+		obs.failedWrite(io.ErrShortWrite)
 	}
 	return n, err
 }
@@ -255,13 +314,16 @@ func (c *smartTCPConn) Close() error {
 	return err
 }
 func (r *proxyDialResult) observeTCP(ctx context.Context, conn netproxy.Conn) netproxy.Conn {
-	if r == nil || r.SmartTicket == nil {
+	sink := r.smartObservationSink()
+	if sink == nil {
 		return conn
 	}
 	c := &smartTCPConn{Conn: conn}
-	c.flow.init(ctx, r.SmartTicket, r.SmartStarted)
+	c.flow.init(ctx, sink, r.SmartStarted)
 	c.observation = &c.flow
-	c.initRetrans(conn, r.SmartTicket)
+	if !r.SmartTicketUnattributed {
+		c.initRetrans(conn, r.SmartTicket)
+	}
 	return c
 }
 
@@ -271,12 +333,88 @@ func (s *smartFlow) failed() {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.failLocked()
+}
+
+func (s *smartFlow) closeLocked() {
+	s.stopSilenceLocked()
+	s.pending = time.Time{}
+	s.writeStart = time.Time{}
+	s.closed = true
+	s.closedFlow.Store(true)
+	s.finished.Store(true)
+}
+
+func (s *smartFlow) failLocked() {
 	if !s.closed && !s.replied && s.ctx.Err() == nil {
 		s.ticket.Failure()
-		s.stopSilenceLocked()
-		s.closed = true
-		s.closedFlow.Store(true)
-		s.finished.Store(true)
+		s.closeLocked()
+	}
+}
+
+func isLocalRelayStopError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if stderrors.Is(err, os.ErrDeadlineExceeded) ||
+		stderrors.Is(err, context.DeadlineExceeded) ||
+		stderrors.Is(err, context.Canceled) {
+		return true
+	}
+	var netErr net.Error
+	return stderrors.As(err, &netErr) && netErr.Timeout()
+}
+
+// failedRead attributes an upstream read error. Local relay deadlines,
+// cancellation and teardown errors cancel observation without penalizing the
+// node. A clean EOF is a normal close unless a request was already written and
+// still has no response; in that case both the wrapped Read path and the Linux
+// splice copy paths use this same rule.
+func (s *smartFlow) failedRead(err error) {
+	if s == nil || err == nil {
+		return
+	}
+	if isLocalRelayStopError(err) || commonerrors.IsCanceledOrClosed(err) || s.ctx.Err() != nil {
+		s.close()
+		return
+	}
+	if !smartPeerError(err) {
+		return
+	}
+	if !stderrors.Is(err, io.EOF) {
+		s.failed()
+		return
+	}
+	if s.finished.Load() {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.replied {
+		return
+	}
+	if s.sent {
+		s.failLocked()
+	}
+	if !s.closed {
+		// Normal close without a request: cancel observation without penalty.
+		s.closeLocked()
+	}
+}
+
+// failedWrite attributes an upstream write error. Explicit peer failures,
+// partial writes and short writes end observation with one Failure feedback.
+// Local deadline, cancellation and close errors cancel without penalty.
+func (s *smartFlow) failedWrite(err error) {
+	if s == nil || err == nil || s.finished.Load() {
+		return
+	}
+	if isLocalRelayStopError(err) || commonerrors.IsCanceledOrClosed(err) || s.ctx.Err() != nil {
+		s.close()
+		return
+	}
+	if smartPeerError(err) {
+		s.failed()
 	}
 }
 

@@ -15,6 +15,12 @@ func smartProbeDisabled(plane *control.ControlPlane, request nativeapi.ProbeRequ
 	if request.Target.Type != "group" {
 		return false
 	}
+	if member.group != nil {
+		return member.group.IsSmart() && member.group.SmartDisabled(member.index)
+	}
+	if plane == nil {
+		return false
+	}
 	for _, g := range plane.OutboundGroups() {
 		if g == nil || !g.IsSmart() || groupIDOf(g.Name) != request.Target.GroupID {
 			continue
@@ -39,6 +45,28 @@ func recordSmartManualProbe(plane *control.ControlPlane, request nativeapi.Probe
 		nt.IpVersion = consts.IpVersionStr_6
 	}
 	latency := time.Duration(*item.LatencyMs * float64(time.Millisecond))
+	if member.group != nil {
+		g := member.group
+		if !g.IsSmart() {
+			return
+		}
+		if request.Target.Type == "group" && groupIDOf(g.Name) != request.Target.GroupID {
+			return
+		}
+		if member.index < 0 || member.index >= len(g.Dialers) || g.Dialers[member.index] != member.dialer {
+			return
+		}
+		if g.SmartDisabled(member.index) {
+			return
+		}
+		g.RecordSmartProbe(member.index, nt, latency)
+		return
+	}
+	if plane == nil {
+		return
+	}
+	// Fallback for callers without owning-group metadata: score only the
+	// groups holding this exact instance.
 	for _, g := range plane.OutboundGroups() {
 		if g == nil || !g.IsSmart() {
 			continue

@@ -37,6 +37,9 @@ func (e *Engine) Reuse(domain string, b int, scope *LeaseScope, admit func(int) 
 	}
 	sid, key, label := e.siteIDs(domain, b)
 	s := e.sites[sid]
+	if s != nil {
+		e.expireSiteBuckets(s, now)
+	}
 	if s == nil || !s.Confirmed || !now.Before(s.Until) || s.Slow[b] >= 3 || s.SlowWindow[b] != now.Unix()/10 {
 		return -1, nil
 	}
@@ -48,6 +51,9 @@ func (e *Engine) Reuse(domain string, b int, scope *LeaseScope, admit func(int) 
 		return -1, nil
 	}
 	id := s.selected(b)
+	if id == "" || s.confirmed[b] != id || !now.Before(s.ConfirmedUntil[b]) {
+		return -1, nil
+	}
 	n, r := e.nodes[id], s.Nodes[id]
 	if n == nil || r == nil || r.Fails[b] != 0 || !r.TrialUntil[b].IsZero() {
 		return -1, nil

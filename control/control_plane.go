@@ -14,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -975,6 +974,13 @@ func NewControlPlaneWithContextOptions(
 		},
 	}
 	constructedPlane = plane
+	plane.SetOnPublished(func() {
+		for _, g := range outbounds {
+			if g != nil {
+				g.ResetSmartDecisions()
+			}
+		}
+	})
 	SetFailedQuicDcidCache(plane.failedQuicDcidCache)
 	SetAnyfromSoMark(global.SoMarkFromDae)
 	plane.deferFuncs = append(plane.deferFuncs, plane.closePublishedListenerFiles)
@@ -1200,6 +1206,10 @@ func (c *ControlPlane) InheritDialerHealthFrom(previous *ControlPlane) {
 		previousGroups[group.Name] = group
 	}
 
+	type dialerHealthKey struct {
+		node  string
+		probe string
+	}
 	for _, group := range c.outbounds {
 		if group == nil {
 			continue
@@ -1209,37 +1219,42 @@ func (c *ControlPlane) InheritDialerHealthFrom(previous *ControlPlane) {
 			continue
 		}
 		fallback := group.CaptureReloadSelectionFallback()
-		oldDialers := make(map[string]*dialer.Dialer, len(oldGroup.Dialers))
+		oldDialers := make(map[dialerHealthKey][]*dialer.Dialer, len(oldGroup.Dialers))
 		for _, d := range oldGroup.Dialers {
-			if d == nil || d.Property() == nil {
+			if d == nil || d.Property() == nil || d.GlobalOption == nil {
 				continue
 			}
-			oldDialers[d.Property().Name] = d
+			key := dialerHealthKey{node: d.StableNodeKey(), probe: d.ProbeConfigKey()}
+			if key.node == "" {
+				continue
+			}
+			oldDialers[key] = append(oldDialers[key], d)
 		}
-		for _, d := range group.Dialers {
-			if d == nil || d.Property() == nil {
+		for i, d := range group.Dialers {
+			if d == nil || d.Property() == nil || d.GlobalOption == nil {
 				continue
 			}
-			if oldDialer := oldDialers[d.Property().Name]; oldDialer != nil {
-				if dialerHealthCheckConfigEqual(d, oldDialer) {
-					d.RestoreHealthSnapshot(oldDialer.ReloadHealthSnapshot())
-				}
+			key := dialerHealthKey{node: d.StableNodeKey(), probe: d.ProbeConfigKey()}
+			if key.node == "" {
+				continue
 			}
+			candidates := oldDialers[key]
+			if len(candidates) == 0 {
+				continue
+			}
+			oldDialer := candidates[0]
+			oldDialers[key] = candidates[1:]
+			if !d.SameProbeConfig(oldDialer) {
+				continue
+			}
+			d.RestoreHealthSnapshot(oldDialer.ReloadHealthSnapshot())
+			// The restored probe predates this generation. Seed the Smart
+			// member so selection does not treat it as a fresh observation
+			// and stamp it with the current time.
+			group.MarkReloadedProbe(i)
 		}
 		group.EnsureReloadSelectionFloor(fallback)
 	}
-}
-
-func dialerHealthCheckConfigEqual(current, previous *dialer.Dialer) bool {
-	if current == nil || previous == nil || current.GlobalOption == nil || previous.GlobalOption == nil {
-		return false
-	}
-	return slices.Equal(current.TcpCheckOptionRaw.Raw, previous.TcpCheckOptionRaw.Raw) &&
-		current.TcpCheckOptionRaw.Method == previous.TcpCheckOptionRaw.Method &&
-		current.TcpCheckOptionRaw.ResolverNetwork == previous.TcpCheckOptionRaw.ResolverNetwork &&
-		slices.Equal(current.CheckDnsOptionRaw.Raw, previous.CheckDnsOptionRaw.Raw) &&
-		current.CheckDnsOptionRaw.ResolverNetwork == previous.CheckDnsOptionRaw.ResolverNetwork &&
-		current.CheckDnsOptionRaw.Somark == previous.CheckDnsOptionRaw.Somark
 }
 
 func isIgnorableBatchLookupErr(err error) bool {
@@ -1400,10 +1415,13 @@ func (c *ControlPlane) dnsUpstreamReadyCallback(dnsUpstream *dns.Upstream) (err 
 
 	///  Notify dialers to check.
 	c.onceNetworkReady.Do(func() {
-		for _, out := range c.outbounds {
-			for _, d := range out.Dialers {
-				d.NotifyCheck()
-			}
+		// Ordinary groups keep the immediate network-ready refresh. A member
+		// that only belongs to Smart groups (including shared dialers kept on
+		// the ordinary ticker) is owned by the Smart scheduler instead: notifying
+		// every Smart member here bypassed its 6+6 first round.
+		ordinary, _ := c.startupCheckGroups()
+		for d := range ordinary {
+			d.NotifyCheck()
 		}
 	})
 	if dnsUpstream == nil {

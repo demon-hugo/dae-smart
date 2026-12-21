@@ -127,7 +127,11 @@ func New(dns *config.Dns, opt *NewOption) (s *Dns, err error) {
 	}
 	if len(dns.Upstream) == 0 {
 		// Immediately ready.
-		go func() { _ = opt.UpstreamReadyCallback(nil) }()
+		go func() {
+			if opt != nil && opt.UpstreamReadyCallback != nil {
+				_ = opt.UpstreamReadyCallback(nil)
+			}
+		}()
 	}
 	return s, nil
 }

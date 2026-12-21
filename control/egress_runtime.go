@@ -9,6 +9,8 @@ import (
 	stderrors "errors"
 	"reflect"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/daeuniverse/dae/component/outbound"
@@ -123,6 +125,9 @@ func (r *egressRuntime) dialers() []*dialer.Dialer {
 // dialerSortKey gives the node listing a stable order that survives map
 // iteration and reloads of the same configuration.
 func dialerSortKey(d *dialer.Dialer) string {
+	if d == nil {
+		return ""
+	}
 	property := d.Property()
 	if property == nil {
 		return ""
@@ -130,7 +135,23 @@ func dialerSortKey(d *dialer.Dialer) string {
 	// Every discriminating field participates, so the order is total for
 	// distinguishable nodes and a merged node always keeps the same
 	// representative metadata.
-	return property.Name + "\x00" + property.Link + "\x00" + property.SubscriptionTag + "\x00" + property.ProviderTag + "\x00" + property.Address + "\x00" + property.Protocol
+	key := property.Name + "\x00" + property.Link + "\x00" + property.SubscriptionTag + "\x00" + property.ProviderTag + "\x00" + property.Address + "\x00" + property.Protocol
+	if d.GlobalOption == nil {
+		return key
+	}
+	// Group overrides clone a node with the same metadata but different check
+	// options (most visibly a different check URL). Include those options so
+	// two clones never compare equal and map iteration cannot reorder them.
+	key += "\x00" + strings.Join(d.TcpCheckOptionRaw.Raw, "\x1f") +
+		"\x00" + d.TcpCheckOptionRaw.Method +
+		"\x00" + d.TcpCheckOptionRaw.ResolverNetwork +
+		"\x00" + strings.Join(d.CheckDnsOptionRaw.Raw, "\x1f") +
+		"\x00" + d.CheckDnsOptionRaw.ResolverNetwork +
+		"\x00" + strconv.FormatUint(uint64(d.CheckDnsOptionRaw.Somark), 10) +
+		"\x00" + strconv.Itoa(int(d.CheckInterval)) +
+		"\x00" + strconv.Itoa(int(d.CheckTolerance)) +
+		"\x00" + strconv.FormatBool(d.CheckDnsTcp)
+	return key
 }
 
 type egressRuntimeLease struct {

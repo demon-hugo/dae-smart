@@ -176,11 +176,12 @@ func relaySmartSniffed(ctx context.Context, dst *smartTCPConn, src *sniffing.Con
 	if n != len(prefix) {
 		return int64(n), io.ErrShortWrite, true
 	}
-	// The first outbound write has already armed the observer. Avoid
-	// timestamping every subsequent upload chunk on this plain socket.
+	// The first outbound write has already armed the observer. Keep the
+	// wrapper on continuation writes so later upstream write errors are
+	// attributed once; sentOnce keeps timestamping off the hot path.
 	buf := relayCopyBufferPool.Get().(*[]byte)
 	defer relayCopyBufferPool.Put(buf)
-	m, err := relayCopyLoop(ctx, dst.Conn, src, *buf, record, onActive)
+	m, err := relayCopyLoop(ctx, dst, src, *buf, record, onActive)
 	return int64(n) + m, err, true
 }
 

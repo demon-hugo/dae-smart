@@ -96,6 +96,81 @@ func parseSmartOptions(priority, disabled string) (*smartOptions, error) {
 	return opt, nil
 }
 
+type smartProbeImportKey struct {
+	engine *smart.Engine
+	node   string
+	config string
+	bucket int
+}
+
+var (
+	smartProbeImportMu   sync.Mutex
+	smartProbeImportSeen = make(map[smartProbeImportKey]int64)
+)
+
+// claimSmartProbeImport records one health observation for an engine node and
+// bucket. Reloading shares the engine, so without this the replacement group's
+// fresh member cursor would re-import the same CheckedAt sample and make its
+// probe timestamp look newly refreshed.
+func claimSmartProbeImport(engine *smart.Engine, node, config string, bucket int, checkedAt time.Time) bool {
+	if engine == nil || checkedAt.IsZero() {
+		return false
+	}
+	stamp := checkedAt.UnixNano()
+	key := smartProbeImportKey{engine: engine, node: node, config: config, bucket: bucket}
+	smartProbeImportMu.Lock()
+	defer smartProbeImportMu.Unlock()
+	if stamp <= smartProbeImportSeen[key] {
+		return false
+	}
+	smartProbeImportSeen[key] = stamp
+	return true
+}
+
+// MarkReloadedProbe seeds the member-side probe cursor from a health snapshot
+// restored by reload inheritance. The restored observation keeps its original
+// CheckedAt and must not be imported again as a fresh sample.
+func (g *DialerGroup) MarkReloadedProbe(index int) {
+	if g == nil {
+		return
+	}
+	s := g.smart.Load()
+	if s == nil || index < 0 || index >= len(s.members) || index >= len(g.Dialers) {
+		return
+	}
+	d := g.Dialers[index]
+	if d == nil {
+		return
+	}
+	m := &s.members[index]
+	for _, item := range []struct {
+		nt     *dialer.NetworkType
+		bucket int
+	}{
+		{nt: &dialer.NetworkType{L4Proto: consts.L4ProtoStr_TCP, IpVersion: consts.IpVersionStr_4}, bucket: 0},
+		{nt: &dialer.NetworkType{L4Proto: consts.L4ProtoStr_TCP, IpVersion: consts.IpVersionStr_6}, bucket: 1},
+	} {
+		_, ref := d.AliveAndProbeRef(item.nt)
+		if ref == nil {
+			continue
+		}
+		if idx := item.nt.Index(); idx >= 0 && idx < len(m.seenProbe) {
+			m.seenProbe[idx].Store(ref)
+		}
+		probe := *ref
+		if !probe.Alive || !probe.HasLatency || probe.CheckedAt.IsZero() {
+			continue
+		}
+		stamp := probe.CheckedAt.UnixNano()
+		for {
+			prev := m.seen[item.bucket].Load()
+			if stamp <= prev || m.seen[item.bucket].CompareAndSwap(prev, stamp) {
+				break
+			}
+		}
+	}
+}
+
 type smartMember struct {
 	candidate smart.Candidate
 	disabled  bool
@@ -120,10 +195,7 @@ func (g *DialerGroup) newSmartGroup(opt *smartOptions) *smartGroup {
 	for i, d := range g.Dialers {
 		m := &s.members[i]
 		p := d.Property()
-		key := p.Link
-		if key == "" {
-			key = p.Name + "\x00" + p.Address + "\x00" + p.Protocol
-		}
+		key := p.StableNodeKey()
 		m.candidate = smart.Candidate{Index: i, ID: fmt.Sprintf("%x", sha256.Sum256([]byte(key))), Priority: 1}
 		if opt != nil {
 			m.disabled = opt.disabled != nil && opt.disabled.MatchString(p.Name)
@@ -219,6 +291,17 @@ func (g *DialerGroup) SmartStats() map[string]uint64 {
 // SmartDecisions returns a bounded, in-memory view of Smart site choices and
 // recent switch reasons. Engine node hashes are mapped back to member indices;
 // unknown or evicted nodes map to -1.
+// ResetSmartDecisions clears transient decision events after a new generation
+// has been published. Prepared or rolled-back candidates must not call it.
+func (g *DialerGroup) ResetSmartDecisions() {
+	if g == nil {
+		return
+	}
+	if s := g.smart.Load(); s != nil && s.engine != nil {
+		s.engine.ResetDecisionEvents()
+	}
+}
+
 func (g *DialerGroup) SmartDecisions(bucket, siteLimit, eventLimit int) (SmartDecisionsSnapshot, error) {
 	if !g.IsSmart() {
 		return SmartDecisionsSnapshot{}, ErrNotSmartGroup
@@ -324,6 +407,11 @@ func (g *DialerGroup) selectSmart(domain string, nt *dialer.NetworkType, strict 
 	p := g.currentSelectionState().policy
 	pin := g.pinnedIndex(nt, p)
 	if pin >= 0 {
+		// A manual override must also invalidate any in-flight speed trial,
+		// because automatic domain learning is detached while pinned.
+		if domain != "" {
+			s.engine.CancelSpeed(domain, smartBucket(nt))
+		}
 		// Temporary overrides must not replace the automatic service lease.
 		domain = ""
 	}
@@ -423,7 +511,9 @@ func (g *DialerGroup) selectSmart(domain string, nt *dialer.NetworkType, strict 
 							if probe.Alive && probe.HasLatency {
 								prev := m.seen[bucket].Load()
 								if stamp := probe.CheckedAt.UnixNano(); stamp > prev && time.Since(probe.CheckedAt) < 30*time.Minute && m.seen[bucket].CompareAndSwap(prev, stamp) {
-									g.RecordSmartProbe(i, admission, probe.Latency)
+									if claimSmartProbeImport(s.engine, m.candidate.ID, d.ProbeConfigKey(), bucket, probe.CheckedAt) {
+										g.RecordSmartProbe(i, admission, probe.Latency)
+									}
 								}
 							}
 							m.seenProbe[idx].CompareAndSwap(prevRef, probeRef)

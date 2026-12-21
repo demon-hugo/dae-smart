@@ -637,6 +637,33 @@ func (p *UdpEndpointPool) Get(key UdpEndpointKey) (udpEndpoint *UdpEndpoint, ok 
 	return ue, ok
 }
 
+type udpDialOptionRetryContextKey struct{}
+
+func markUdpDialOptionRetryContext(ctx context.Context) context.Context {
+	return context.WithValue(ctx, udpDialOptionRetryContextKey{}, true)
+}
+
+func isUdpDialOptionRetryContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	_, ok := ctx.Value(udpDialOptionRetryContextKey{}).(bool)
+	return ok
+}
+
+func (p *UdpEndpointPool) failUdpEndpointDial(key UdpEndpointKey, createOption *UdpEndpointOptions, dialOption *DialOption, err error) (*UdpEndpoint, error) {
+	if err == nil {
+		return nil, nil
+	}
+	if dialOption != nil {
+		reportUdpEndpointDialCreateFailure(key, dialOption, err, true)
+	}
+	if shouldCacheUdpEndpointCreateFailure(err) {
+		p.cacheFailureLocked(key, createOption.Log)
+	}
+	return nil, err
+}
+
 // createEndpointLocked dials and registers a new UdpEndpoint under the caller's shard lock.
 // The caller MUST hold the shard mutex for key before calling this function.
 func (p *UdpEndpointPool) createEndpointLocked(key UdpEndpointKey, createOption *UdpEndpointOptions) (*UdpEndpoint, error) {
@@ -657,7 +684,7 @@ func (p *UdpEndpointPool) createEndpointLocked(key UdpEndpointKey, createOption 
 
 	// Tie endpoint creation to the caller lifecycle so reload/shutdown cancels
 	// in-flight UDP dials instead of waiting for the full dial timeout.
-	ctx, cancel := context.WithTimeout(baseCtx, consts.DefaultDialTimeout)
+	ctx, cancel := context.WithTimeout(baseCtx, smartDialBudget)
 	defer cancel()
 
 	dialOption, err := createOption.GetDialOption(ctx)
@@ -667,63 +694,80 @@ func (p *UdpEndpointPool) createEndpointLocked(key UdpEndpointKey, createOption 
 		}
 		return nil, err
 	}
+	if dialOption == nil || dialOption.Dialer == nil {
+		return nil, fmt.Errorf("dial option has no dialer")
+	}
+	noDialTime := smartContextExpired(ctx)
 	udpConn, err := dialOption.Dialer.DialContext(ctx, dialOption.Network, dialOption.Target)
 	if err != nil && dialOption.SmartTicket != nil {
 		smartRetries := 0
 		for err != nil && dialOption.SmartTicket != nil {
 			ticket := dialOption.SmartTicket
-			if ctx.Err() == nil && smartPeerError(err) {
-				ticket.Failure()
+			attemptExpired := smartContextExpired(ctx)
+			if !noDialTime && smartDialAttemptFailed(err, attemptExpired, baseCtx) {
+				if !dialOption.SmartTicketUnattributed {
+					ticket.Failure()
+				}
 			}
-			if smartRetries >= 2 || ctx.Err() != nil || commonerrors.IsCanceledOrClosed(err) ||
+			if smartRetries >= 2 || attemptExpired || noDialTime ||
+				commonerrors.IsCanceledOrClosed(err) || isLocalResourceError(err) ||
+				smartContextExpired(baseCtx) ||
 				dialOption.Outbound.PinsSelection(outbound.SelectionNetworkUDP) {
 				break
 			}
 			old := dialOption.Dialer
-			retryOption, retryErr := createOption.GetDialOption(ctx)
+			if smartContextExpired(ctx) {
+				break
+			}
+			retryOption, retryErr := createOption.GetDialOption(markUdpDialOptionRetryContext(ctx))
 			if retryErr != nil {
-				err = retryErr
+				// Preserve the last real dial error when retry selection
+				// finds no further candidate. Only an initial selection
+				// failure is reported as ErrNoAliveDialer.
 				break
 			}
 			if retryOption == nil || retryOption.Dialer == nil || retryOption.Dialer == old {
 				break
 			}
+			// Recheck the shared budget after reselection. A backup with no
+			// remaining dial time must not be dialed or attributed a Failure.
+			if smartContextExpired(ctx) {
+				break
+			}
 			ticket.Retry()
 			smartRetries++
 			dialOption = retryOption
+			noDialTime = smartContextExpired(ctx)
 			udpConn, err = dialOption.Dialer.DialContext(ctx, dialOption.Network, dialOption.Target)
 		}
 		if err != nil {
-			if shouldCacheUdpEndpointCreateFailure(err) {
-				p.cacheFailureLocked(key, createOption.Log)
-			}
-			return nil, err
+			return p.failUdpEndpointDial(key, createOption, dialOption, err)
 		}
 		goto dialSuccess
 	}
 	if err != nil {
-		reportUdpEndpointDialCreateFailure(key, dialOption, err, !shouldForceMarkUnavailableOnProxyDialError(err))
 		if shouldForceMarkUnavailableOnProxyDialError(err) {
 			// Keep ordinary policies' existing recovery behavior.
+			reportUdpEndpointDialCreateFailure(key, dialOption, err, false)
 			retryCtx, retryCancel := context.WithTimeout(baseCtx, consts.DefaultDialTimeout)
-			retryOption, retryErr := createOption.GetDialOption(retryCtx)
-			if retryErr == nil {
-				dialOption = retryOption
-				udpConn, err = dialOption.Dialer.DialContext(retryCtx, dialOption.Network, dialOption.Target)
+			retryOption, retryErr := createOption.GetDialOption(markUdpDialOptionRetryContext(retryCtx))
+			if retryErr != nil {
 				retryCancel()
-				if err == nil {
-					goto dialSuccess
-				}
-				reportUdpEndpointDialCreateFailure(key, dialOption, err, true)
-			} else {
-				retryCancel()
-				err = retryErr
+				return p.failUdpEndpointDial(key, createOption, dialOption, retryErr)
 			}
+			if retryOption == nil || retryOption.Dialer == nil {
+				retryCancel()
+				return p.failUdpEndpointDial(key, createOption, dialOption, err)
+			}
+			dialOption = retryOption
+			udpConn, err = dialOption.Dialer.DialContext(retryCtx, dialOption.Network, dialOption.Target)
+			retryCancel()
+			if err == nil {
+				goto dialSuccess
+			}
+			return p.failUdpEndpointDial(key, createOption, dialOption, err)
 		}
-		if shouldCacheUdpEndpointCreateFailure(err) {
-			p.cacheFailureLocked(key, createOption.Log)
-		}
-		return nil, err
+		return p.failUdpEndpointDial(key, createOption, dialOption, err)
 	}
 
 dialSuccess:
@@ -732,7 +776,7 @@ dialSuccess:
 		_ = udpConn.Close()
 		return nil, fmt.Errorf("protocol does not support udp")
 	}
-	ue, smartObservation := allocUdpEndpoint(baseCtx, dialOption.SmartTicket)
+	ue, smartObservation := allocUdpEndpoint(baseCtx, dialOption.smartObservationSink())
 	ue.conn = packetConn
 	ue.smartObservation = smartObservation
 	ue.handler = createOption.Handler

@@ -124,8 +124,17 @@ func (c *ControlPlane) PublishActiveDebugState() {
 // is set before the generation is published and never runs for a candidate that
 // is rolled back.
 func (c *ControlPlane) SetOnPublished(f func()) {
-	if c != nil {
+	if c == nil || f == nil {
+		return
+	}
+	prev := c.onPublished
+	if prev == nil {
 		c.onPublished = f
+		return
+	}
+	c.onPublished = func() {
+		prev()
+		f()
 	}
 }
 

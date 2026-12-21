@@ -181,6 +181,11 @@ func (ue *UdpEndpoint) applyUpstreamReadErrorPolicy(err error, retire func()) bo
 		}
 	}
 	if ue.shouldRetireOnReadError(err) {
+		// An explicit rejection before any reply must leave Failure feedback;
+		// a normal close cancels silence without penalizing the node.
+		if !errors.IsUDPEndpointNormalClose(err) && smartPeerError(err) && ue.smartObservation != nil {
+			ue.smartObservation.failed()
+		}
 		retire()
 		if ue.isConnectionRefused(err) {
 			ue.handleProxyServerFailure()

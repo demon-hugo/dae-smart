@@ -964,8 +964,16 @@ func (d *Dialer) aliveBackground() {
 			checkFamily = consts.L4ProtoStr_TCP
 		}
 
+		if checkFamily == "" && !d.allowFullCheck() {
+			// A generic or pre-activation notification woke this smart-scheduled
+			// member without a scheduler round; ignore it instead of probing
+			// outside the 6+6 batch.
+			continue
+		}
+
+		var smartReports []func(bool)
 		if checkFamily == "" {
-			d.smartFullCheck.Store(time.Now().UnixNano())
+			smartReports = d.takeSmartReports()
 		}
 		d.TcpCheckOptionRaw.Reset()
 		d.CheckDnsOptionRaw.Reset()
@@ -981,7 +989,18 @@ func (d *Dialer) aliveBackground() {
 		}
 
 		var wg sync.WaitGroup
-		d.submitCheckTasks(workerPool, &wg, opts, checkFamily != "", cycleRes)
+		submitted := d.submitCheckTasks(workerPool, &wg, opts, checkFamily != "", cycleRes)
+		if checkFamily == "" {
+			attempted := submitted > 0
+			if attempted {
+				// Only an actually submitted probe counts as an attempt. A
+				// nonblocking pool rejection (overload) leaves the timestamp
+				// untouched so the scheduler retries instead of treating the
+				// skipped member as probed.
+				d.smartFullCheck.Store(time.Now().UnixNano())
+			}
+			d.finishSmartReports(smartReports, attempted)
+		}
 		// Per-cycle waiter goroutine evaluated (round 11) and kept: it runs
 		// microseconds per interval across all dialers; alternatives either
 		// spin or complicate submit/failure accounting.
@@ -1001,10 +1020,6 @@ func (d *Dialer) aliveBackground() {
 			// nodes (e.g. V4 OK, V6 broken) to eventually wash white their penalty.
 			d.NotifyPeriodicCheckResult(consts.L4ProtoStr_TCP, cycleRes.tcpSuccess, cycleRes.tcpFailure && !cycleRes.tcpSuccess)
 			d.NotifyPeriodicCheckResultForType(udp4CheckDnsOpt.networkType, cycleRes.udpSuccess, cycleRes.udpFailure && !cycleRes.udpSuccess)
-		}
-
-		if checkFamily == "" {
-			d.smartFullCheck.Store(time.Now().UnixNano())
 		}
 
 		// Targeted checks don't disturb the periodic timer — only full checks do.
@@ -1048,8 +1063,11 @@ func filterCheckOptsByFamily(opts []*CheckOption, family consts.L4ProtoStr) []*C
 	return result
 }
 
-// submitCheckTasks submits check tasks to worker pool.
-func (d *Dialer) submitCheckTasks(workerPool *ants.Pool, wg *sync.WaitGroup, opts []*CheckOption, isResuscitation bool, cycle *cycleResult) {
+// submitCheckTasks submits check tasks to worker pool. It returns the number
+// of tasks accepted synchronously by the pool; resuscitation tasks are
+// staggered asynchronously and are not included.
+func (d *Dialer) submitCheckTasks(workerPool *ants.Pool, wg *sync.WaitGroup, opts []*CheckOption, isResuscitation bool, cycle *cycleResult) int {
+	submitted := 0
 	for _, opt := range opts {
 		// No need to test if there is no dialer selection policy using its latency.
 		if !d.hasAliveDialerSets(opt.networkType) {
@@ -1066,7 +1084,7 @@ func (d *Dialer) submitCheckTasks(workerPool *ants.Pool, wg *sync.WaitGroup, opt
 
 		select {
 		case <-d.ctx.Done():
-			return
+			return submitted
 		default:
 		}
 
@@ -1081,7 +1099,7 @@ func (d *Dialer) submitCheckTasks(workerPool *ants.Pool, wg *sync.WaitGroup, opt
 			}
 			_, _ = d.check(checkOpt, isResuscitation, cycle)
 		}
-		submitNow := func() {
+		submitNow := func() bool {
 			// wg ownership: the worker Dones on completion; callers of
 			// submitNow must Done only when the worker never runs.
 			if err := workerPool.Submit(worker); err != nil {
@@ -1089,7 +1107,9 @@ func (d *Dialer) submitCheckTasks(workerPool *ants.Pool, wg *sync.WaitGroup, opt
 				// periodic, so skip this probe instead of spawning an unbounded
 				// goroutine that can outlive the dialer lifecycle.
 				wg.Done()
+				return false
 			}
+			return true
 		}
 
 		if isResuscitation {
@@ -1112,15 +1132,38 @@ func (d *Dialer) submitCheckTasks(workerPool *ants.Pool, wg *sync.WaitGroup, opt
 			})
 			continue
 		}
-		submitNow()
+		if submitNow() {
+			submitted++
+		}
 	}
+	return submitted
+}
+
+// allowFullCheck reports whether a full check notification that just woke the
+// worker may run now. Ordinary dialers accept any notification; smart-scheduled
+// members only accept one announced by the group scheduler.
+func (d *Dialer) allowFullCheck() bool {
+	if !d.smartScheduled.Load() {
+		return true
+	}
+	return d.smartCheckPending.Swap(false)
 }
 
 // NotifyCheck will succeed only when CheckEnabled is true.
 func (d *Dialer) NotifyCheck() {
+	if d.smartScheduled.Load() {
+		// Full-round timing for smart-scheduled members belongs to the group
+		// scheduler; generic notifications (network-ready, API refresh) must
+		// not wake their worker and bypass the 6+6 batch.
+		return
+	}
+	d.notifyFullCheck()
+}
+
+func (d *Dialer) notifyFullCheck() bool {
 	select {
 	case <-d.ctx.Done():
-		return
+		return false
 	default:
 	}
 
@@ -1131,16 +1174,18 @@ func (d *Dialer) NotifyCheck() {
 	now := time.Now().UnixNano()
 	pre := d.lastNotifyCheck.Load()
 	if now-pre < int64(2*time.Second) {
-		return
+		return false
 	}
 	if !d.lastNotifyCheck.CompareAndSwap(pre, now) {
-		return
+		return false
 	}
 
 	select {
 	// If fail to push elem to chan, the check is in process.
 	case d.checkCh <- time.Now():
+		return true
 	default:
+		return false
 	}
 }
 

@@ -198,19 +198,30 @@ func (c *ControlPlane) allowConnectionErrorLog(now time.Time) bool {
 }
 
 type DialOption struct {
-	SmartTicket   *smart.Ticket
-	Target        string
-	Dialer        *dialer.Dialer
-	Outbound      *ob.DialerGroup
-	Network       string
-	NetworkType   *dialer.NetworkType
-	SniffedDomain string
-	IsDialIp      bool
-	Excluded      *dialer.Dialer
-	Binding       UdpFlowBinding
+	SmartTicket             *smart.Ticket
+	SmartTicketUnattributed bool
+	Target                  string
+	Dialer                  *dialer.Dialer
+	Outbound                *ob.DialerGroup
+	Network                 string
+	NetworkType             *dialer.NetworkType
+	SniffedDomain           string
+	IsDialIp                bool
+	Excluded                *dialer.Dialer
+	Binding                 UdpFlowBinding
 	// NowNano is an optional pre-calculated timestamp to avoid calling time.Now
 	// in the hot path. If 0, time.Now will be used.
 	NowNano int64
+}
+
+func (o *DialOption) smartObservationSink() smartObservationSink {
+	if o == nil || o.SmartTicket == nil {
+		return nil
+	}
+	if o.SmartTicketUnattributed {
+		return suppressedSmartTicket{ticket: o.SmartTicket}
+	}
+	return o.SmartTicket
 }
 
 func ChooseNatTimeout(data []byte, sniffDns bool) (dmsg *dnsmessage.Msg, timeout time.Duration) {
@@ -806,11 +817,7 @@ func (c *ControlPlane) handlePktOwned(data []byte, src, realDst netip.AddrPort, 
 					// Transient write failure: drop the datagram, keep the session.
 					return nil
 				}
-				if ue != nil && ue.Outbound != nil && ue.Outbound.IsSmart() {
-					pin := takeUdpEndpointRebuildPin(err)
-					if pin != nil {
-						pin()
-					}
+				if ue != nil && ue.Outbound != nil && ue.Outbound.IsSmart() && !isUdpEndpointRebuildError(err) {
 					_ = DefaultUdpEndpointPool.Remove(ueKey, ue)
 					return nil
 				}
@@ -1027,6 +1034,8 @@ afterSniffing:
 	}
 	// Keep UDP target pinned to original destination IP to avoid QUIC session issues.
 	dialTarget := ue.dialTargetForWrite(realDst)
+	// Pin the first route decision across endpoint-creation and getNew retries.
+	var routeDecision proxyRouteDecision
 getNew:
 	if retry > MaxRetry {
 		c.log.WithFields(logrus.Fields{
@@ -1122,24 +1131,33 @@ getNew:
 					Network:      "udp",
 					Excluded:     excludedDialer,
 					ExcludedList: excludedDialers,
+					route:        &routeDecision,
 				}
 
 				res, err := c.chooseProxyDialer(dialParam)
 				if err != nil {
-					if res != nil {
-						c.noteOutboundDialError(res)
-					} else if dialParam.Outbound != consts.OutboundBlock {
-						c.outboundCountersForIndex(dialParam.Outbound).AddError()
+					if !isUdpDialOptionRetryContext(ctx) {
+						if res != nil {
+							c.noteOutboundDialError(res)
+						} else if dialParam.Outbound != consts.OutboundBlock {
+							c.noteOutboundDialErrorIndex(dialParam.Outbound)
+						}
 					}
 					if res != nil && res.Outbound != nil && stderrors.Is(err, ob.ErrNoAliveDialer) {
-						res.Outbound.HandleNoAliveDialer(
-							res.OrigNetworkType,
-							res.SelectionNetworkTypeObj,
-							realSrc,
-							realDst,
-							domain,
-							res.IsDialIp,
-						)
+						// Only a first selection with no healthy candidate is a
+						// group admission failure. A retry that exhausted the
+						// already-tried exclusions must not trigger the
+						// rate-limited full-group probe or mask the last dial error.
+						if dialParam.Excluded == nil && len(dialParam.ExcludedList) == 0 {
+							res.Outbound.HandleNoAliveDialer(
+								res.OrigNetworkType,
+								res.SelectionNetworkTypeObj,
+								realSrc,
+								realDst,
+								domain,
+								res.IsDialIp,
+							)
+						}
 						return nil, err
 					}
 					return nil, err
@@ -1160,16 +1178,17 @@ getNew:
 
 				option = &DialOption{
 					// Keep fixed-IP target even if chooseProxyDialer selected a domain target.
-					Target:        dialTarget,
-					SmartTicket:   res.SmartTicket,
-					Dialer:        res.Dialer,
-					Outbound:      res.Outbound,
-					Network:       res.Network,
-					NetworkType:   res.SelectionNetworkTypeObj,
-					SniffedDomain: res.SniffedDomain,
-					IsDialIp:      res.IsDialIp,
-					Excluded:      excludedDialer,
-					NowNano:       nowNano,
+					Target:                  dialTarget,
+					SmartTicket:             res.SmartTicket,
+					SmartTicketUnattributed: res.SmartTicketUnattributed,
+					Dialer:                  res.Dialer,
+					Outbound:                res.Outbound,
+					Network:                 res.Network,
+					NetworkType:             res.SelectionNetworkTypeObj,
+					SniffedDomain:           res.SniffedDomain,
+					IsDialIp:                res.IsDialIp,
+					Excluded:                excludedDialer,
+					NowNano:                 nowNano,
 				}
 				if res.SmartTicket != nil {
 					excludedDialer = res.Dialer
@@ -1226,11 +1245,7 @@ getNew:
 				packetIndex++
 				continue
 			}
-			if ue != nil && ue.Outbound != nil && ue.Outbound.IsSmart() {
-				pin := takeUdpEndpointRebuildPin(err)
-				if pin != nil {
-					pin()
-				}
+			if ue != nil && ue.Outbound != nil && ue.Outbound.IsSmart() && !isUdpEndpointRebuildError(err) {
 				_ = DefaultUdpEndpointPool.Remove(ueKey, ue)
 				return nil
 			}

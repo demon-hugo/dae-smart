@@ -37,11 +37,9 @@ var (
 				fmt.Println(err)
 				os.Exit(1)
 			}
-			for i := range conf.Group {
-				if _, err := outbound.NewDialerSelectionPolicyFromGroupParam(&conf.Group[i]); err != nil {
-					fmt.Printf("group %q: %v\n", conf.Group[i].Name, err)
-					os.Exit(1)
-				}
+			if err := validateGroupPolicies(conf); err != nil {
+				fmt.Println(err)
+				os.Exit(1)
 			}
 			if err := conf.Api.Validate(); err != nil {
 				fmt.Println(err)
@@ -148,6 +146,21 @@ func validateRoutingRules(log *logrus.Logger, conf *config.Config, externGeoData
 	})
 	if err != nil {
 		return fmt.Errorf("invalid routing rules: %w", err)
+	}
+	return nil
+}
+
+// validateGroupPolicies applies the smart/select policy parser to every
+// configured group. validate and the config API share it so a group that the
+// daemon refuses to build cannot pass the write-time candidate check either.
+func validateGroupPolicies(conf *config.Config) error {
+	if conf == nil {
+		return fmt.Errorf("nil config")
+	}
+	for i := range conf.Group {
+		if _, err := outbound.NewDialerSelectionPolicyFromGroupParam(&conf.Group[i]); err != nil {
+			return fmt.Errorf("group %q: %w", conf.Group[i].Name, err)
+		}
 	}
 	return nil
 }

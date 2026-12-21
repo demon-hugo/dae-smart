@@ -101,9 +101,12 @@ type Dialer struct {
 	ctx           context.Context
 	cancel        context.CancelFunc
 
-	checkActivated bool
-	smartScheduled atomic.Bool
-	smartFullCheck atomic.Int64
+	checkActivated    bool
+	smartScheduled    atomic.Bool
+	smartCheckPending atomic.Bool
+	smartFullCheck    atomic.Int64
+	smartReportMu     sync.Mutex
+	smartReports      []func(bool)
 
 	httpClients  map[string]*http.Client
 	httpClientMu sync.Mutex

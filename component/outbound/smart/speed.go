@@ -26,7 +26,6 @@ type speedState struct {
 	baseline, original, first          time.Duration
 	verifyUntil, cooldown, preferUntil time.Time
 	revision                           uint64
-	announced                          uint64
 	settled                            bool
 }
 
@@ -110,14 +109,25 @@ func (e *Engine) speedPick(key string, now time.Time, ids []string, scores []flo
 		s.alternate = ids[alt]
 		e.stats["speed_trials"]++
 	}
-	if alt != chosen && s.announced != s.revision {
-		s.announced = s.revision
-		e.recordDecision(Decision{
-			At: now, SiteID: siteID, SiteLabel: siteLabel, Bucket: bucket,
-			From: s.source, To: ids[alt], Reason: ReasonSlowTransfer,
-		})
-	}
 	return alt, s.revision
+}
+
+// CancelSpeed aborts any active speed validation or preference for a domain
+// and TCP family. Manual overrides call this before detaching a domain from
+// automatic site learning, so clearing the override cannot resume stale trials.
+func (e *Engine) CancelSpeed(domain string, bucket int) {
+	if domain == "" || !validBucket(bucket) || bucket > 1 {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	_, key, _ := e.siteIDs(domain, bucket)
+	if key == "" {
+		return
+	}
+	if s := e.speeds[key]; s != nil {
+		s.stop(e.now(), 0)
+	}
 }
 
 // Transfer is the time between first byte and the first complete MiB.
@@ -171,26 +181,47 @@ func (t *Ticket) Transfer(d time.Duration) {
 			return
 		}
 		median := (s.first + d) / 2
+		site := e.sites[t.site]
+		siteValid := t.site != "" && site != nil && now.Before(site.Until) && site.seq[t.bucket] == t.seq
 		switch {
 		case median*5 <= s.original*3 && median <= 2*s.baseline:
+			if !siteValid {
+				s.stop(now, 0)
+				return
+			}
 			s.preferUntil = now.Add(10 * time.Minute)
 			s.verifyUntil = time.Time{}
 			s.settled = true
 			s.revision++
-			if site := e.sites[t.site]; site != nil && t.site != "" && s.alternate != "" {
-				site.Exceptions[t.bucket] = s.alternate
-				site.SwitchAt[t.bucket] = now
-				site.Slow[t.bucket] = 0
-				site.slowAt[t.bucket] = time.Time{}
+			label := site.label
+			site.Confirmed = true
+			site.Until = now.Add(siteTTL)
+			site.confirmed[t.bucket] = s.alternate
+			site.ConfirmedUntil[t.bucket] = now.Add(siteTTL)
+			site.Exceptions[t.bucket] = s.alternate
+			site.candidateUntil[t.bucket] = time.Time{}
+			site.SwitchAt[t.bucket] = now
+			site.Slow[t.bucket] = 0
+			site.slowAt[t.bucket] = time.Time{}
+			if !site.preferredConfirmed || site.Preferred == "" {
+				site.Preferred = s.alternate
+				site.preferredConfirmed = true
 			}
-			e.stats["speed_degraded"]++
-		case median > 3*s.baseline && median*4 >= s.original*3 && median*4 <= s.original*5:
-			label := ""
-			if site := e.sites[t.site]; site != nil {
-				label = site.label
-			}
+			e.bumpSiteBucket(site, t.bucket)
 			e.recordDecision(Decision{
 				At: now, SiteID: t.site, SiteLabel: label, Bucket: t.bucket,
+				From: s.source, To: s.alternate, Reason: ReasonSlowTransfer,
+				LatencyMs: float64(median) / float64(time.Millisecond),
+				BestMs:    float64(s.baseline) / float64(time.Millisecond),
+			})
+			e.stats["speed_degraded"]++
+		case median > 3*s.baseline && median*4 >= s.original*3 && median*4 <= s.original*5:
+			if !siteValid {
+				s.stop(now, 0)
+				return
+			}
+			e.recordDecision(Decision{
+				At: now, SiteID: t.site, SiteLabel: site.label, Bucket: t.bucket,
 				From: s.source, Reason: ReasonSiteLimited,
 				LatencyMs: float64(median) / float64(time.Millisecond),
 				BestMs:    float64(s.baseline) / float64(time.Millisecond),
