@@ -231,3 +231,10 @@ group {
 - 24 真实流量：DNS 53/5353 TCP/UDP 四组、Bilibili/京东直连 `direct_SYN True`、YouTube 204、OpenAI 401、Cloudflare 200、`1.1.1.1` 四次 200、Google IPv4/IPv6 与 Cloudflare UDP `binding_ok` 均通过；Gstatic 本次首轮偶发外网超时（历史同类波动）；启动日志 `Advisory probe` 为 0。
 - 24 合成 v25 全部通过：`speed-check degraded` 节点 6→7、`limited` 6→4→6（9 次交付完整）；`fault4` 7→4、`fault6` 0→3，均 34 次唯一交付/0 重复/既有连接完整；`outage` 44 次唯一交付、0 重复、20 站点共享、2 次恢复、空闲 UDP 冻结、TCP 冻结约 6.99s。
 - v25 证据位于 `<证据目录>/v25-*`；最终二进制已部署于 `<隔离验证目录>/bin/dae`。
+
+### 第二十五至二十七版：v26 复审 23 项修复与 v27 验证
+
+- **修复范围**：结算改为按节点/网络分桶的时间窗索引（8192 待定约 1.8 ms，不再 O(n²) 持锁扫描事件）；站点逐桶记录候选、确认成员、期限与序号，写盘只用已确认成员重建例外并兼容旧快照；冻结区分静默/硬失败，纯 IP 静默不单独满足跨站阈值，仅回滚窗口增量并保留既有冷却；迟到成功只撤销自身静默临时失败；速度验证核对站点序号与验证代次；共享预算/固定首拨路由/本地资源错误/TCP 写错归因/UDP 旧包时序/过度探测与重复订阅/诊断计数均按复审要求收口。
+- **测试**：提交 `8ebea73` 纳入全部新增测试。`go test -race -count=5 ./component/outbound/smart` 通过；Linux 交叉编译后在隔离 `daed` 上 `control.test/cmd.test/component_outbound.test/component_outbound_dialer.test/component_dns.test/component_outbound_smart.test` 各 `-test.count=5` 全包通过，`GOOS=linux go vet` 相关包通过。
+- **构建与部署**：VM105 上由 `8ebea73` 源码以 Go 1.27.5 构建 `dae-smart-v27`，SHA-256 `184d4ae7c2ab016f5e927ea1ea07a070149c59152f33cf3c3ae9adf9fead5881`；部署 `/opt/dae/releases/v2.1.3-smart-v27/dae`，原子切换 `/usr/local/bin/dae`；配置 SHA-256 保持 `898f583583c69b1c8fea3069c0c498393bf4e923a71de8ec77daed7e150303a8`，保留 v26（`d13cc769...edde1`）回滚版本。
+- **线上 5 轮只读验证**：连续 5 轮均稳定 PID 292166、`NRestarts=0`、datapath `active`、eBPF `healthy`、无冻结、无零样本确认真实性异常、无致命日志；Smart 响应样本 457→463→469→479→484，选择 630→637→651→666→672。验证后清理 VM105 历史源码/构建副本、性能与合成验证目录/日志/旧版本，磁盘占用从 6.5G 降至 3.3G，仅保留 v27、v26 回滚、运行配置与 Smart 状态。
