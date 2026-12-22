@@ -19,28 +19,34 @@ const (
 // are the engine's keyed hashes; SiteLabel is transient display metadata and
 // is never persisted.
 type Decision struct {
-	At          time.Time
-	SiteID      string
-	SiteLabel   string
-	Bucket      int
-	From        string
-	To          string
-	Reason      string
-	LatencyMs   float64
-	BestMs      float64
-	SlowWindows int
-	Failures    int
+	At            time.Time
+	SiteID        string
+	SiteLabel     string
+	Bucket        int
+	From          string
+	To            string
+	Reason        string
+	LatencyMs     float64
+	BestMs        float64
+	SlowWindows   int
+	Failures      int
+	TrialRevision uint64
 }
 
 type DecisionBucket struct {
-	Present   bool
-	Node      string
-	AverageMs float64
-	Samples   uint64
-	UpdatedAt time.Time
-	Failures  int
-	Slow      int
-	Confirmed bool
+	Present     bool
+	Node        string
+	AverageMs   float64
+	Samples     uint64
+	UpdatedAt   time.Time
+	Failures    int
+	Slow        int
+	Confirmed   bool
+	SlowSamples int
+	SlowCount   int
+	SlowRatio   float64
+	SlowP50Ms   float64
+	SlowP95Ms   float64
 }
 
 type DecisionSite struct {
@@ -100,16 +106,13 @@ func (s *site) selectedAt(b int, now time.Time) string {
 	if s == nil {
 		return ""
 	}
-	if s.selectionActive(b, now) {
-		return s.selected(b)
+	if now.Before(s.candidateUntil[b]) {
+		return s.Exceptions[b]
 	}
-	if s.confirmed[b] != "" && now.Before(s.ConfirmedUntil[b]) {
+	if now.Before(s.ConfirmedUntil[b]) {
 		return s.confirmed[b]
 	}
-	if !s.Confirmed && now.Before(s.Until) {
-		return s.Preferred
-	}
-	return s.Preferred
+	return s.livePreferred(now)
 }
 
 // Decisions returns a bounded copy of current site views and recent events.
@@ -138,12 +141,22 @@ func (e *Engine) Decisions(bucket, siteLimit, eventLimit int) DecisionSnapshot {
 					continue
 				}
 				r := s.Nodes[nodeID]
-				active := nodeID == s.Exceptions[b] || (r != nil && (r.Real[b].Count > 0 || r.Fails[b] > 0 || s.Slow[b] > 0))
+				active := (nodeID == s.Exceptions[b] && s.Confirmed) ||
+					(r != nil && (r.Real[b].Count > 0 || r.Fails[b] > 0 || s.Slow[b] > 0))
 				if !active {
 					continue
 				}
 				confirmed := s.confirmed[b] != "" && s.confirmed[b] == nodeID && now.Before(s.ConfirmedUntil[b])
-				bv := DecisionBucket{Present: true, Node: nodeID, Confirmed: confirmed, Slow: s.Slow[b]}
+				samples, slowCount := s.votes[b].counts()
+				ratio := 0.0
+				if samples > 0 {
+					ratio = float64(slowCount) / float64(samples)
+				}
+				bv := DecisionBucket{
+					Present: true, Node: nodeID, Confirmed: confirmed, Slow: s.Slow[b],
+					SlowSamples: samples, SlowCount: slowCount, SlowRatio: ratio,
+					SlowP50Ms: s.votes[b].quantile(.50), SlowP95Ms: s.votes[b].quantile(.95),
+				}
 				if r != nil {
 					bv.AverageMs = r.Real[b].Value
 					bv.Samples = r.Real[b].Count

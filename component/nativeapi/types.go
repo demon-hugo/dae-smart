@@ -241,6 +241,11 @@ type SmartDecisionBucket struct {
 	Failures          int      `json:"failures"`
 	SlowWindows       int      `json:"slow_windows"`
 	Confirmed         bool     `json:"confirmed"`
+	SlowSamples       int      `json:"slow_samples,omitempty"`
+	SlowCount         int      `json:"slow_count,omitempty"`
+	SlowRatio         float64  `json:"slow_ratio,omitempty"`
+	SlowP50Ms         float64  `json:"slow_p50_ms,omitempty"`
+	SlowP95Ms         float64  `json:"slow_p95_ms,omitempty"`
 }
 
 type SmartDecisionSite struct {
@@ -254,17 +259,18 @@ type SmartDecisionSite struct {
 }
 
 type SmartDecisionEvent struct {
-	At           string   `json:"at"`
-	SiteID       string   `json:"site_id"`
-	Site         string   `json:"site,omitempty"`
-	Bucket       string   `json:"bucket"`
-	FromMemberID *string  `json:"from_member_id"`
-	ToMemberID   *string  `json:"to_member_id"`
-	Reason       string   `json:"reason"`
-	LatencyMs    *float64 `json:"latency_ms,omitempty"`
-	BestMs       *float64 `json:"best_ms,omitempty"`
-	SlowWindows  *int     `json:"slow_windows,omitempty"`
-	Failures     *int     `json:"failures,omitempty"`
+	At            string   `json:"at"`
+	SiteID        string   `json:"site_id"`
+	Site          string   `json:"site,omitempty"`
+	Bucket        string   `json:"bucket"`
+	FromMemberID  *string  `json:"from_member_id"`
+	ToMemberID    *string  `json:"to_member_id"`
+	Reason        string   `json:"reason"`
+	LatencyMs     *float64 `json:"latency_ms,omitempty"`
+	BestMs        *float64 `json:"best_ms,omitempty"`
+	SlowWindows   *int     `json:"slow_windows,omitempty"`
+	Failures      *int     `json:"failures,omitempty"`
+	TrialRevision uint64   `json:"trial_revision,omitempty"`
 }
 
 type SmartDecisions struct {

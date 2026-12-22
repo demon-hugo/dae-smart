@@ -923,6 +923,7 @@ func TestGroupPublishesOptimisticAlive(t *testing.T) {
 	}{
 		{consts.DialerSelectionPolicy_Fixed, true},
 		{consts.DialerSelectionPolicy_Random, true},
+		{consts.DialerSelectionPolicy_Smart, true},
 		{consts.DialerSelectionPolicy_MinLastLatency, false},
 		{consts.DialerSelectionPolicy_MinAverage10Latencies, false},
 		{consts.DialerSelectionPolicy_MinMovingAverageLatencies, false},
@@ -930,5 +931,33 @@ func TestGroupPublishesOptimisticAlive(t *testing.T) {
 		if got := groupPublishesOptimisticAlive(tc.policy); got != tc.want {
 			t.Fatalf("groupPublishesOptimisticAlive(%v) = %v, want %v", tc.policy, got, tc.want)
 		}
+	}
+}
+
+func TestSmartKernelAdmissionSurvivesEmptyHealthSet(t *testing.T) {
+	g := smartFixture(t, "", "", "A")
+	var published []bool
+	g.aliveChangeCallback = func(alive bool, nt *dialer.NetworkType, _ bool) {
+		if nt.HealthKey() == TestNetworkType.HealthKey() {
+			published = append(published, alive)
+		}
+	}
+	d := g.Dialers[0]
+	d.ReportUnavailableForced(TestNetworkType, errors.New("offline"))
+	if g.MustGetAliveDialerSet(TestNetworkType).Len() != 0 {
+		t.Fatal("expected an empty TCP4 set")
+	}
+	// A delayed availability notification must never disable Smart's
+	// userspace selection, even when the set is genuinely empty.
+	g.publishAliveChange(false, TestNetworkType, false)
+	if len(published) == 0 || !published[len(published)-1] {
+		t.Fatalf("closed the Smart kernel slot: %v", published)
+	}
+	if selected, _, err := g.Select(TestNetworkType, true); !errors.Is(err, ErrNoAliveDialer) || selected != nil {
+		t.Fatalf("unhealthy node selected in userspace: %v, %v", selected, err)
+	}
+	d.MarkAliveForReloadFallback(TestNetworkType)
+	if selected, _, err := g.Select(TestNetworkType, true); err != nil || selected != d {
+		t.Fatalf("healthy node not selectable after recovery: %v, %v", selected, err)
 	}
 }

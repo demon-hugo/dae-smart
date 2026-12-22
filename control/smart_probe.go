@@ -4,7 +4,6 @@
 package control
 
 import (
-	"fmt"
 	"sync"
 	"time"
 
@@ -73,41 +72,25 @@ func (c *ControlPlane) startupCheckGroups() (map[*dialer.Dialer]bool, []*outboun
 // configuration share one unit and one 6+6 slot; their usage aggregates to the
 // maximum so a heavily used duplicate still promotes its identity. Shared
 // ordinary-group instances and disabled entries are excluded.
-func smartProbeGroupMembers(g *outbound.DialerGroup, ordinary map[*dialer.Dialer]bool, last map[string]time.Time) ([]smartProbeMember, map[int]string) {
-	type probeUnit struct {
-		index int
-		usage uint64
-		key   string
-	}
-	units := make([]*probeUnit, 0, len(g.Dialers))
-	byKey := make(map[string]*probeUnit, len(g.Dialers))
-	for j, d := range g.Dialers {
-		if d == nil || ordinary[d] || g.SmartDisabled(j) {
+func smartProbeGroupMembers(g *outbound.DialerGroup, ordinary map[*dialer.Dialer]bool, last map[int]time.Time) []smartProbeMember {
+	// The membership is immutable for this scheduler generation, so the
+	// representative index is also the stable key for the last attempt.
+	members := make([]smartProbeMember, 0, len(g.Dialers))
+	byIndex := make(map[int]int, len(g.Dialers))
+	for j := range g.Dialers {
+		index := g.SmartProbeRepresentative(j)
+		if index < 0 || g.Dialers[index] == nil || ordinary[g.Dialers[index]] {
 			continue
 		}
-		config := d.ProbeConfigKey()
-		identity := d.StableNodeKey()
-		key := identity + "\x00" + config
-		if identity == "" {
-			key = fmt.Sprintf("\x00instance:%d\x00%s", j, config)
-		}
 		usage := g.SmartUsage(j)
-		unit := byKey[key]
-		if unit == nil {
-			unit = &probeUnit{index: j, usage: usage, key: key}
-			byKey[key] = unit
-			units = append(units, unit)
-		} else if usage > unit.usage {
-			unit.usage = usage
+		if pos, ok := byIndex[index]; ok {
+			members[pos].usage = max(members[pos].usage, usage)
+			continue
 		}
+		byIndex[index] = len(members)
+		members = append(members, smartProbeMember{index: index, usage: usage, last: last[index]})
 	}
-	members := make([]smartProbeMember, len(units))
-	keys := make(map[int]string, len(units))
-	for i, unit := range units {
-		members[i] = smartProbeMember{index: unit.index, usage: unit.usage, last: last[unit.key]}
-		keys[unit.index] = unit.key
-	}
-	return members, keys
+	return members
 }
 
 func (c *ControlPlane) activateSmartChecks() {
@@ -133,7 +116,7 @@ func (c *ControlPlane) startGroupChecks() {
 }
 
 func (c *ControlPlane) runSmartProbeScheduler(ordinary map[*dialer.Dialer]bool, groups []*outbound.DialerGroup) {
-	last := make(map[*outbound.DialerGroup]map[string]time.Time, len(groups))
+	last := make(map[*outbound.DialerGroup]map[int]time.Time, len(groups))
 	var lastMu sync.Mutex
 	now := time.Now()
 	due := make([]time.Time, len(groups))
@@ -166,9 +149,9 @@ func (c *ControlPlane) runSmartProbeScheduler(ordinary map[*dialer.Dialer]bool, 
 			}
 			lastMu.Lock()
 			if last[group] == nil {
-				last[group] = make(map[string]time.Time)
+				last[group] = make(map[int]time.Time)
 			}
-			members, keys := smartProbeGroupMembers(group, ordinary, last[group])
+			members := smartProbeGroupMembers(group, ordinary, last[group])
 			lastMu.Unlock()
 			selected := selectSmartProbeMembers(members)
 			for _, j := range selected {
@@ -176,7 +159,6 @@ func (c *ControlPlane) runSmartProbeScheduler(ordinary map[*dialer.Dialer]bool, 
 				if d == nil {
 					continue
 				}
-				probeKey := keys[j]
 				requestedAt := now
 				d.NotifyScheduledCheckWithReport(requestedAt, func(attempted bool) {
 					if !attempted {
@@ -184,10 +166,10 @@ func (c *ControlPlane) runSmartProbeScheduler(ordinary map[*dialer.Dialer]bool, 
 					}
 					lastMu.Lock()
 					if last[group] == nil {
-						last[group] = make(map[string]time.Time)
+						last[group] = make(map[int]time.Time)
 					}
-					if requestedAt.After(last[group][probeKey]) {
-						last[group][probeKey] = requestedAt
+					if requestedAt.After(last[group][j]) {
+						last[group][j] = requestedAt
 					}
 					lastMu.Unlock()
 				})

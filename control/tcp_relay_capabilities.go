@@ -7,12 +7,17 @@ package control
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 
 	"github.com/daeuniverse/dae/component/sniffing"
 	"github.com/daeuniverse/outbound/netproxy"
 )
+
+// errTCPRelayPrefixFlush marks a failure while flushing buffered client
+// prefix bytes before an eBPF offload session installs its Smart observer.
+var errTCPRelayPrefixFlush = errors.New("tcp relay prefix flush failed")
 
 type relaySegmentSource interface {
 	TakeRelaySegments() [][]byte

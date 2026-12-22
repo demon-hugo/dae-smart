@@ -33,6 +33,7 @@ func TestSmartDialBudget(t *testing.T) {
 				defer stop()
 				parent = ctx
 			}
+			started := time.Now()
 			var attempts []context.Context
 			dial := smartDialFunc(func(ctx context.Context) (netproxy.Conn, error) {
 				if len(attempts) > 0 {
@@ -62,9 +63,11 @@ func TestSmartDialBudget(t *testing.T) {
 			require.True(t, ok)
 			second, ok := attempts[1].Deadline()
 			require.True(t, ok)
-			require.Equal(t, first, second)
+			require.True(t, first.Before(second), "first attempt must leave time for a backup")
+			require.True(t, first.After(started))
+			require.False(t, second.After(time.Now().Add(smartDialBudget)), "backup must not extend the budget")
 			if deadline, ok := parent.Deadline(); ok {
-				require.Equal(t, deadline, first)
+				require.Equal(t, deadline, second)
 			}
 			require.ErrorIs(t, attempts[1].Err(), context.Canceled)
 		})

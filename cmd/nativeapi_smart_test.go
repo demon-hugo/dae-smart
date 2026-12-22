@@ -37,6 +37,10 @@ func TestSmartGroupMapping(t *testing.T) {
 	require.NotNil(t, site.TCP4.AverageResponseMs)
 	require.Equal(t, uint64(1), site.TCP4.Samples)
 	require.True(t, site.TCP4.Confirmed)
+	require.Equal(t, 1, site.TCP4.SlowSamples)
+	require.Zero(t, site.TCP4.SlowCount)
+	require.Zero(t, site.TCP4.SlowRatio)
+	require.Greater(t, site.TCP4.SlowP50Ms, 0.0)
 	require.Nil(t, site.TCP6)
 
 	d2, _, _, ticket2, err := item.group.SelectSmart("example.com", nt, true, d)

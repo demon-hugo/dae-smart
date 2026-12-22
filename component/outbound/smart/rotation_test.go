@@ -197,7 +197,7 @@ func TestSmartRotationRecycledSite(t *testing.T) {
 		t.Fatal("expected one recycled slot and fresh identity")
 	}
 	late.Response(time.Second)
-	if s.Confirmed || s.Slow != [4]int{} || s.Exceptions != [4]string{} || s.recent != [4]leaseHint{} || *r != (record{}) {
+	if s.Confirmed || s.Slow != [4]int{} || s.Exceptions != [4]string{fresh.node} || s.candidateUntil != [4]time.Time{now.Add(10 * time.Second)} || s.recent != [4]leaseHint{} || *r != (record{}) {
 		t.Fatal("reused slot inherited service feedback")
 	}
 	fresh.Response(time.Millisecond)

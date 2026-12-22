@@ -698,18 +698,29 @@ func (p *UdpEndpointPool) createEndpointLocked(key UdpEndpointKey, createOption 
 		return nil, fmt.Errorf("dial option has no dialer")
 	}
 	noDialTime := smartContextExpired(ctx)
-	udpConn, err := dialOption.Dialer.DialContext(ctx, dialOption.Network, dialOption.Target)
+	firstCtx := ctx
+	var firstCancel context.CancelFunc
+	if deadline, ok := ctx.Deadline(); ok && dialOption.SmartTicket.HasBackup() {
+		if first := smartFirstDeadline(ctx, deadline, dialOption.SmartTicket); first.Before(deadline) {
+			firstCtx, firstCancel = context.WithDeadline(ctx, first)
+		}
+	}
+	udpConn, err := dialOption.Dialer.DialContext(firstCtx, dialOption.Network, dialOption.Target)
+	firstExpired := err != nil && smartContextExpired(firstCtx)
+	if firstCancel != nil {
+		firstCancel()
+	}
 	if err != nil && dialOption.SmartTicket != nil {
 		smartRetries := 0
 		for err != nil && dialOption.SmartTicket != nil {
 			ticket := dialOption.SmartTicket
-			attemptExpired := smartContextExpired(ctx)
+			attemptExpired := smartContextExpired(ctx) || (smartRetries == 0 && firstExpired)
 			if !noDialTime && smartDialAttemptFailed(err, attemptExpired, baseCtx) {
 				if !dialOption.SmartTicketUnattributed {
 					ticket.Failure()
 				}
 			}
-			if smartRetries >= 2 || attemptExpired || noDialTime ||
+			if smartRetries >= 2 || smartContextExpired(ctx) || noDialTime ||
 				commonerrors.IsCanceledOrClosed(err) || isLocalResourceError(err) ||
 				smartContextExpired(baseCtx) ||
 				dialOption.Outbound.PinsSelection(outbound.SelectionNetworkUDP) {

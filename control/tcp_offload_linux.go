@@ -152,11 +152,11 @@ func (c *ControlPlane) tryOffloadTCPRelay(ctx context.Context, left, right netpr
 	// rightRecord. Drained kernel-queue bytes are not covered by the tcp_info
 	// baselines (which are sampled after the drain), so record them explicitly.
 	prefixN, err := tcpOffloadFlushLeftPrefix(left, right)
-	if err != nil {
-		return false, "prefix flush failed", err
-	}
-	if prefixN > 0 {
+	if prefixN > 0 && rightRecord != nil {
 		rightRecord(int64(prefixN))
+	}
+	if err != nil {
+		return false, "prefix flush failed", fmt.Errorf("%w: %w", errTCPRelayPrefixFlush, err)
 	}
 
 	session, err := newTCPRelayOffloadSession(c.log, bpf.FastSock, bpf.TcpOffloadPause, bpf.TcpOffloadSent, left, right, leftRecord, rightRecord)

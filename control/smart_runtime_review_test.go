@@ -321,8 +321,8 @@ func reviewUDPGetOrCreate(cp *ControlPlane, pool *UdpEndpointPool, parent contex
 		Ctx:     parent,
 		Log:     reviewQuietLogger(),
 		Handler: func(*UdpEndpoint, []byte, netip.AddrPort) error { return nil },
-		GetDialOption: func(context.Context) (*DialOption, error) {
-			res, err := cp.chooseProxyDialer(param)
+		GetDialOption: func(ctx context.Context) (*DialOption, error) {
+			res, err := cp.chooseProxyDialerContext(ctx, param)
 			if err != nil {
 				return nil, err
 			}

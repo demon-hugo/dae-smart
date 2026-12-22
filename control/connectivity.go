@@ -148,16 +148,13 @@ func (c *ControlPlane) resumeOutboundConnectivityUpdates(publish func(uint8, boo
 
 // publishOutboundConnectivity writes one outbound's kernel admission flags.
 //
-// Random, Fixed and Select policies keep admission open for userspace
+// Smart, Random, Fixed and Select policies keep admission open for userspace
 // selection. For the automatic `min*` policies health decides admission, but a
 // runtime pin overrides that decision: the user chose a member, userspace will
 // dial it, and the kernel must not drop the flow because probe health says the
 // group is empty.
 func (c *ControlPlane) publishOutboundConnectivity(outboundID int, group *outbound.DialerGroup, publish func(uint8, bool, *dialer.NetworkType)) {
-	policy := group.GetSelectionPolicy()
-	publishHealth := c.dialMode == consts.DialMode_Ip &&
-		policy != consts.DialerSelectionPolicy_Random &&
-		!policy.IgnoresDialerHealth()
+	publishHealth := c.dialMode == consts.DialMode_Ip && !group.PublishesOptimisticAlive()
 	for _, healthKey := range dialer.StandardHealthKeys() {
 		networkType := healthKey.NetworkType()
 		alive := true

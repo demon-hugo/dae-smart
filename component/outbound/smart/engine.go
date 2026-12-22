@@ -4,6 +4,7 @@ package smart
 
 import (
 	"container/list"
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -29,11 +30,12 @@ const (
 )
 
 type Candidate struct {
-	Pinned   bool
-	Index    int
-	ID       string
-	Priority float64
-	Probe    time.Duration
+	Pinned      bool
+	Index       int
+	ID          string
+	Priority    float64
+	Probe       time.Duration
+	probeConfig string
 }
 type average struct {
 	Value   float64
@@ -83,7 +85,7 @@ func (a *average) fresh(now time.Time) bool {
 
 type node struct {
 	Real      [4]average
-	Probe     [4]average
+	Probes    []probeSample `json:",omitempty"`
 	Jitter    [4]average
 	Loss      [4]average
 	Failure   [4]float64
@@ -95,6 +97,8 @@ type node struct {
 	Used    time.Time
 }
 type record struct {
+	failureEpoch [4]uint64 // identifies the uninterrupted failure streak
+
 	TrialUntil [4]time.Time
 	Real       [4]average
 	Fails      [4]int
@@ -132,6 +136,7 @@ type site struct {
 	Slow           [4]int
 	SlowWindow     [4]int64
 	SwitchAt       [4]time.Time
+	votes          [4]slowVotes
 	slowAt         [4]time.Time // transient time of the last slow window sample
 	// confirmed tracks the last node that actually confirmed this bucket's
 	// lease. It is runtime-only: snapshots persist only successful bindings.
@@ -140,6 +145,8 @@ type site struct {
 	preferredConfirmed bool
 }
 type event struct {
+	prev, next *event
+	live       bool
 	At         time.Time
 	Node, Site string
 	Bucket     int
@@ -160,10 +167,193 @@ type pending struct {
 	Ticket *Ticket
 	Silent bool
 }
-type successBin struct {
-	At     time.Time
-	Second int64
-	Count  int
+
+// Retain exact admission times. At most maxFailureEvents failures can
+// contribute, so one more than a quarter of that many successes rules
+// out an 80% failure rate. Every count reported at freeze time is exact.
+const maxFailureEvents = 8192
+const successLimit = maxFailureEvents/4 + 1
+
+type successWindow struct {
+	times []time.Time
+	head  int
+}
+
+func (w *successWindow) add(now time.Time) {
+	if len(w.times) < successLimit {
+		w.times = append(w.times, now)
+		return
+	}
+	w.times[w.head] = now
+	w.head = (w.head + 1) % successLimit
+}
+
+func (w *successWindow) count(now time.Time) int {
+	// Search the logical, oldest-first order even after the ring wraps.
+	n := len(w.times)
+	expired := sort.Search(n, func(i int) bool {
+		return now.Sub(w.times[(w.head+i)%n]) < 10*time.Second
+	})
+	return n - expired
+}
+
+// Per-window slow evidence is counted independently for page and media
+// responses so fast page traffic cannot hide a slow video CDN (or vice
+// versa). A category with a slow majority takes the window unless it is a
+// single stray sample among another active category.
+type categoryVotes struct {
+	slow, fast int
+	latency    [len(slowLatencyBounds) + 1]uint32
+}
+
+var slowLatencyBounds = [...]float64{50, 100, 200, 500, 1000, 2000, 5000}
+
+func slowLatencyIndex(ms float64) int {
+	for i, bound := range slowLatencyBounds {
+		if ms <= bound {
+			return i
+		}
+	}
+	return len(slowLatencyBounds)
+}
+
+type slowVotes struct {
+	base    int
+	classes [2]categoryVotes
+}
+
+const (
+	slowClassPage = iota
+	slowClassMedia
+)
+
+func (c *categoryVotes) addLatency(ms float64) {
+	if ms <= 0 || ms > 5000 {
+		if ms > 5000 {
+			ms = 5000
+		} else {
+			return
+		}
+	}
+	c.latency[slowLatencyIndex(ms)]++
+}
+
+func (v *slowVotes) counts() (samples, slow int) {
+	for i := range v.classes {
+		samples += v.classes[i].slow + v.classes[i].fast
+		slow += v.classes[i].slow
+	}
+	return samples, slow
+}
+
+func (v *slowVotes) quantile(p float64) float64 {
+	var hist [len(slowLatencyBounds) + 1]uint64
+	var total uint64
+	for i := range v.classes {
+		for j, n := range v.classes[i].latency {
+			hist[j] += uint64(n)
+			total += uint64(n)
+		}
+	}
+	if total == 0 {
+		return 0
+	}
+	target := uint64(math.Ceil(p * float64(total)))
+	if target == 0 {
+		target = 1
+	}
+	var cumulative uint64
+	for i, n := range hist {
+		cumulative += n
+		if cumulative >= target {
+			upper := 5000.0
+			if i < len(slowLatencyBounds) {
+				upper = slowLatencyBounds[i]
+			}
+			lower := 0.0
+			if i > 0 {
+				lower = slowLatencyBounds[i-1]
+			}
+			return lower + (upper-lower)/2
+		}
+	}
+	return 5000
+}
+
+func (v *slowVotes) isSlow() bool {
+	totalSlow, totalFast, activeClasses := 0, 0, 0
+	for i := range v.classes {
+		c := &v.classes[i]
+		n := c.slow + c.fast
+		if n > 0 {
+			activeClasses++
+		}
+		totalSlow += c.slow
+		totalFast += c.fast
+	}
+	if totalSlow > totalFast {
+		return true
+	}
+	for i := range v.classes {
+		c := &v.classes[i]
+		n := c.slow + c.fast
+		if n == 0 || c.slow <= c.fast {
+			continue
+		}
+		if n >= 2 || activeClasses == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *site) observeSlow(b int, now time.Time, slow bool, media bool, latencyMs float64) {
+	window := now.Unix() / 10
+	v := &s.votes[b]
+	if window != s.SlowWindow[b] {
+		if now.Sub(s.slowAt[b]) > siteSlowWindow {
+			s.Slow[b] = 0
+		}
+		*v = slowVotes{base: s.Slow[b]}
+		s.SlowWindow[b] = window
+	}
+	class := slowClassPage
+	if media {
+		class = slowClassMedia
+	}
+	if slow {
+		v.classes[class].slow++
+	} else {
+		v.classes[class].fast++
+	}
+	v.classes[class].addLatency(latencyMs)
+	if v.isSlow() {
+		s.Slow[b] = v.base + 1
+		s.slowAt[b] = now
+	} else {
+		s.Slow[b] = 0
+		s.slowAt[b] = time.Time{}
+	}
+}
+
+// isMediaDomain separates YouTube's page/video metadata from its video CDN
+// hosts within the shared Google service. Only the host is inspected; no
+// domain ever enters metrics or snapshots.
+func isMediaDomain(domain string) bool {
+	host := domain
+	if i := strings.IndexByte(host, ':'); i >= 0 {
+		host = host[:i]
+	}
+	host = strings.TrimSuffix(host, ".")
+	const suffix = "googlevideo.com"
+	if len(host) < len(suffix) {
+		return false
+	}
+	start := len(host) - len(suffix)
+	if !strings.EqualFold(host[start:], suffix) {
+		return false
+	}
+	return start == 0 || host[start-1] == '.'
 }
 
 // identitySet2 keeps only the distinct identities needed for recovery
@@ -242,9 +432,28 @@ type pickBuffers struct {
 type hotStats struct {
 	selections       uint64
 	selectionBuckets [4]uint64
+	selectionReasons [6]uint64
 	responses        uint64
 	responseBuckets  [4]uint64
 	leaseHits        uint64
+}
+
+const (
+	selectionReasonInitial = iota
+	selectionReasonSticky
+	selectionReasonFasterMember
+	selectionReasonConnectionFailure
+	selectionReasonSpeedTrial
+	selectionReasonPinned
+)
+
+var selectionReasonNames = [6]string{
+	"selection_reason_initial",
+	"selection_reason_sticky",
+	"selection_reason_faster_member",
+	"selection_reason_connection_failure",
+	"selection_reason_speed_trial",
+	"selection_reason_pinned",
 }
 
 // Engine owns one group's learning. All entry points are safe concurrently.
@@ -259,7 +468,7 @@ type Engine struct {
 	scratch     pickBuffers
 	speeds      map[string]*speedState
 	frozenSince [4]time.Time
-	successes   [4][10]successBin
+	successes   [4]successWindow
 	pendingNext time.Time
 	nodeIDs     map[string]string
 	pruned      time.Time
@@ -268,7 +477,7 @@ type Engine struct {
 	key         [32]byte
 	nodes       map[string]*node
 	sites       map[string]*site
-	events      []event
+	events      failureHistory
 	pending     []pending
 	frozen      [4]bool
 	recovery    [4]recovery
@@ -370,6 +579,10 @@ func (e *Engine) bumpSiteBucket(s *site, b int) {
 	e.sequence++
 	s.seq[b] = e.sequence
 	s.Seq = e.sequence
+	s.Slow[b] = 0
+	s.slowAt[b] = time.Time{}
+	s.SlowWindow[b] = 0
+	s.votes[b] = slowVotes{}
 }
 
 // expireSiteBuckets clears per-bucket confirmation and provisional candidate
@@ -379,69 +592,67 @@ func (e *Engine) expireSiteBuckets(s *site, now time.Time) {
 	if s == nil {
 		return
 	}
-	anyConfirmed := false
-	for b := 0; b < 4; b++ {
+	for b := range s.confirmed {
 		if s.confirmed[b] != "" && !now.Before(s.ConfirmedUntil[b]) {
-			old := s.confirmed[b]
 			s.confirmed[b] = ""
 			s.ConfirmedUntil[b] = time.Time{}
-			if s.Exceptions[b] == old {
-				s.Exceptions[b] = ""
-				e.bumpSiteBucket(s, b)
-			}
 		}
-		if !s.candidateUntil[b].IsZero() && !now.Before(s.candidateUntil[b]) {
-			s.candidateUntil[b] = time.Time{}
-			target := ""
-			if s.confirmed[b] != "" && now.Before(s.ConfirmedUntil[b]) {
-				target = s.confirmed[b]
-			}
-			if s.Exceptions[b] != target {
-				s.Exceptions[b] = target
-				e.bumpSiteBucket(s, b)
-			}
+		if now.Before(s.candidateUntil[b]) {
+			continue
 		}
-		if s.confirmed[b] != "" && now.Before(s.ConfirmedUntil[b]) {
-			anyConfirmed = true
+		s.candidateUntil[b] = time.Time{}
+		if s.Exceptions[b] != s.confirmed[b] {
+			s.Exceptions[b] = s.confirmed[b]
+			e.bumpSiteBucket(s, b)
 		}
 	}
-	if s.Confirmed && !anyConfirmed {
-		s.Confirmed = false
-		s.preferredConfirmed = false
-		for b := 0; b < 4; b++ {
-			if s.Exceptions[b] != "" {
-				s.Exceptions[b] = ""
-				e.bumpSiteBucket(s, b)
-			}
+	s.refreshPreferred(now)
+}
+
+// A shared preference needs a live confirmation of that exact member.
+// Use the same fallback order as the persisted snapshot.
+func (s *site) livePreferred(now time.Time) string {
+	var first string
+	for b, id := range s.confirmed {
+		if id == "" || !now.Before(s.ConfirmedUntil[b]) {
+			continue
 		}
-		if s.Until.After(now.Add(10 * time.Second)) {
-			s.Until = now.Add(10 * time.Second)
+		if id == s.Preferred {
+			return id
 		}
+		if first == "" {
+			first = id
+		}
+	}
+	return first
+}
+
+func (s *site) refreshPreferred(now time.Time) {
+	id := s.livePreferred(now)
+	s.Confirmed = id != ""
+	s.preferredConfirmed = s.Confirmed
+	if s.Confirmed {
+		s.Preferred = id
 	}
 }
 
-// selectionActive reports whether the bucket's current selection still owns a
-// valid lease. A bucket-specific override must be confirmed or remain inside
-// its own 10-second provisional deadline; it cannot borrow another bucket's
-// one-hour confirmation.
+func (s *site) bindCandidate(b int, id string, now time.Time) {
+	s.Exceptions[b] = id
+	if s.confirmed[b] == id && now.Before(s.ConfirmedUntil[b]) {
+		s.candidateUntil[b] = time.Time{}
+		return
+	}
+	s.candidateUntil[b] = now.Add(10 * time.Second)
+	if s.Until.Before(s.candidateUntil[b]) {
+		s.Until = s.candidateUntil[b]
+	}
+}
+
 func (s *site) selectionActive(b int, now time.Time) bool {
-	if s == nil {
-		return false
-	}
-	id := s.selected(b)
-	if id == "" {
-		return false
-	}
 	if s.Exceptions[b] != "" {
-		if s.confirmed[b] == id && s.ConfirmedUntil[b].After(now) {
-			return true
-		}
-		if !s.candidateUntil[b].IsZero() && s.candidateUntil[b].After(now) {
-			return true
-		}
-		return !s.Confirmed && s.Until.After(now)
+		return now.Before(s.candidateUntil[b]) || (s.confirmed[b] == s.Exceptions[b] && now.Before(s.ConfirmedUntil[b]))
 	}
-	return s.Until.After(now)
+	return s.preferredConfirmed && s.livePreferred(now) != ""
 }
 
 // At capacity, reuse the least-recently-used slot and one record. Tickets
@@ -531,10 +742,13 @@ func decayPenalty(value float64, age, window time.Duration) float64 {
 }
 
 func (n *node) score(id string, b int, s *site, now time.Time, fallback float64, priority float64) float64 {
+	return n.scoreFor(id, b, s, now, fallback, priority, "")
+}
+func (n *node) scoreFor(id string, b int, s *site, now time.Time, fallback, priority float64, config string) float64 {
 	value := fallback
 	if n != nil {
-		r, p := &n.Real[b], &n.Probe[b]
-		real, probe := r.fresh(now), p.fresh(now)
+		r, p := &n.Real[b], n.probe(b, config)
+		real, probe := r.fresh(now), p != nil && p.fresh(now)
 		if real && probe {
 			value = .85*r.Value + .15*p.Value
 		} else if real {
@@ -655,13 +869,39 @@ func (e *Engine) Pick(domain string, bucket int, candidates []Candidate) (int, *
 
 // PickWithScope lets a fixed group reuse a confirmed choice within this second.
 func (e *Engine) PickWithScope(domain string, bucket int, candidates []Candidate, scope *LeaseScope) (int, *Ticket) {
+	return e.PickWithScopeContext(context.Background(), domain, bucket, candidates, scope)
+}
+
+func contextExpired(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	if ctx.Err() != nil {
+		return true
+	}
+	deadline, ok := ctx.Deadline()
+	return ok && !time.Now().Before(deadline)
+}
+
+// PickWithScopeContext also checks the remaining retry budget under the lock.
+// A timer callback can lag its deadline, so check both cancellation and time.
+func (e *Engine) PickWithScopeContext(ctx context.Context, domain string, bucket int, candidates []Candidate, scope *LeaseScope) (int, *Ticket) {
 	if !validBucket(bucket) {
 		return -1, nil
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if contextExpired(ctx) {
+		return -1, nil
+	}
 	now := e.now()
+	if contextExpired(ctx) {
+		return -1, nil
+	}
 	e.settle(now)
+	if contextExpired(ctx) {
+		return -1, nil
+	}
 	if now.Sub(e.pruned) >= time.Minute {
 		e.prune(now)
 		e.pruned = now
@@ -720,13 +960,15 @@ func (e *Engine) PickWithScope(domain string, bucket int, candidates []Candidate
 				refs[i] = candidateRef{input: c.ID, id: ids[i], node: n}
 			}
 		}
-		if c.Probe > 0 && !n.Probe[bucket].fresh(now) {
-			n.Probe[bucket].add(clampLatency(c.Probe), now)
+		probe := n.probe(bucket, c.probeConfig)
+		if c.Probe > 0 && (probe == nil || !probe.fresh(now)) {
+			n.addProbe(bucket, c.probeConfig, c.Probe, now)
+			probe = n.probe(bucket, c.probeConfig)
 		}
 		if n.Real[bucket].fresh(now) {
 			known = append(known, n.Real[bucket].Value)
-		} else if n.Probe[bucket].fresh(now) {
-			known = append(known, n.Probe[bucket].Value)
+		} else if probe != nil && probe.fresh(now) {
+			known = append(known, probe.Value)
 		}
 	}
 	fallback := 300.
@@ -742,7 +984,6 @@ func (e *Engine) PickWithScope(domain string, bucket int, candidates []Candidate
 	if s != nil {
 		preferred = s.selected(bucket)
 		activeSelection = preferred != "" && s.selectionActive(bucket, now)
-		s.recent[bucket] = leaseHint{}
 	}
 	for i, c := range candidates {
 		if ids[i] == "" {
@@ -750,7 +991,7 @@ func (e *Engine) PickWithScope(domain string, bucket int, candidates []Candidate
 			continue
 		}
 		if s != nil {
-			if r := s.Nodes[ids[i]]; r != nil && !c.Pinned && r.Fails[bucket] >= 2 && (now.Sub(r.FailureAt[bucket]) < time.Minute || now.Before(r.TrialUntil[bucket])) {
+			if !c.Pinned && s.Nodes[ids[i]].cooling(bucket, now) {
 				scores[i] = math.Inf(1)
 				continue
 			}
@@ -765,7 +1006,7 @@ func (e *Engine) PickWithScope(domain string, bucket int, candidates []Candidate
 		} else {
 			n = e.nodes[ids[i]]
 		}
-		scores[i] = n.score(ids[i], bucket, s, now, fallback, p)
+		scores[i] = n.scoreFor(ids[i], bucket, s, now, fallback, p, c.probeConfig)
 		if scores[i] < bestScore {
 			best = i
 			bestScore = scores[i]
@@ -777,26 +1018,34 @@ func (e *Engine) PickWithScope(domain string, bucket int, candidates []Candidate
 	if best < 0 {
 		return -1, nil
 	}
+	// Ranking (including settling feedback) may consume the rest of the
+	// budget. No selection event, lease, or sequence change after expiry.
+	if contextExpired(ctx) {
+		return -1, nil
+	}
+	if s != nil {
+		s.recent[bucket] = leaseHint{}
+	}
 	chosen := best
+	reason := selectionReasonSticky
 	if current >= 0 {
 		chosen = current
 		if s.Slow[bucket] >= 3 && now.Sub(s.SwitchAt[bucket]) >= time.Minute && scores[current] > bestScore+math.Max(50, bestScore*.25) {
 			chosen = best
+			reason = selectionReasonFasterMember
 			e.recordDecision(Decision{
 				At: now, SiteID: sid, SiteLabel: s.label, Bucket: bucket,
 				From: ids[current], To: ids[best], Reason: ReasonFasterMember,
 				LatencyMs: scores[current], BestMs: bestScore, SlowWindows: s.Slow[bucket],
 			})
-			s.Exceptions[bucket] = ids[best]
-			s.candidateUntil[bucket] = now.Add(10 * time.Second)
+			s.bindCandidate(bucket, ids[best], now)
 			s.SwitchAt[bucket] = now
-			s.Slow[bucket] = 0
-			s.slowAt[bucket] = time.Time{}
 			e.bumpSiteBucket(s, bucket)
 			e.stats["soft_switches"]++
 		}
 	}
 	if current < 0 {
+		reason = selectionReasonInitial
 		limit := bestScore + math.Max(20, bestScore*.1)
 		if sid == "" {
 			e.round++
@@ -835,7 +1084,8 @@ func (e *Engine) PickWithScope(domain string, bucket int, candidates []Candidate
 			}
 			if s == nil {
 				s = e.reserveSite(sid, ids[chosen], label, now)
-			} else {
+			} else if preferred != "" {
+				reason = selectionReasonConnectionFailure
 				failures := 0
 				if r := s.Nodes[preferred]; r != nil {
 					failures = r.Fails[bucket]
@@ -845,25 +1095,31 @@ func (e *Engine) PickWithScope(domain string, bucket int, candidates []Candidate
 					From: preferred, To: ids[chosen], Reason: ReasonConnectionFailure,
 					BestMs: bestScore, Failures: failures,
 				})
-				s.Exceptions[bucket] = ids[chosen]
-				if s.confirmed[bucket] == ids[chosen] && now.Before(s.ConfirmedUntil[bucket]) {
-					s.candidateUntil[bucket] = time.Time{}
-				} else {
-					s.candidateUntil[bucket] = now.Add(10 * time.Second)
-				}
-				s.Slow[bucket] = 0
-				s.slowAt[bucket] = time.Time{}
+				s.bindCandidate(bucket, ids[chosen], now)
 				e.bumpSiteBucket(s, bucket)
 				e.stats["hard_switches"]++
 			}
 		}
+	}
+	// Stamp the first pick in each bucket too, including a shared fallback.
+	// A concurrent confirmation in another bucket must not redirect its reply.
+	if s != nil && s.Exceptions[bucket] == "" {
+		s.bindCandidate(bucket, ids[chosen], now)
 	}
 	var revision uint64
 	if e.frozen[bucket] {
 		speedKey = ""
 	}
 	if speedKey != "" {
-		chosen, revision = e.speedPick(speedKey, now, ids, scores, chosen, candidates[chosen].Pinned, sid, label, bucket)
+		var speedChosen int
+		speedChosen, revision = e.speedPick(speedKey, now, ids, scores, chosen, candidates[chosen].Pinned, sid, label, bucket)
+		if speedChosen != chosen {
+			reason = selectionReasonSpeedTrial
+		}
+		chosen = speedChosen
+	}
+	if candidates[chosen].Pinned {
+		reason = selectionReasonPinned
 	}
 	if s != nil {
 		e.touchSite(s, now)
@@ -871,9 +1127,8 @@ func (e *Engine) PickWithScope(domain string, bucket int, candidates []Candidate
 			if len(s.Nodes) >= 8 {
 				var old string
 				var oldest time.Time
-				current := s.selected(bucket)
 				for id, r := range s.Nodes {
-					if id == s.Preferred || id == current || id == ids[chosen] {
+					if slices.Contains(s.confirmed[:], id) || slices.Contains(s.Exceptions[:], id) {
 						continue
 					}
 					at := r.lastActive()
@@ -881,17 +1136,13 @@ func (e *Engine) PickWithScope(domain string, bucket int, candidates []Candidate
 						old, oldest = id, at
 					}
 				}
-				if old == "" {
-					for id := range s.Nodes {
-						if id != ids[chosen] {
-							old = id
-							break
-						}
-					}
+				// Four confirmations and four candidates can occupy every
+				// slot. A speed trial must not displace an active binding.
+				if old != "" {
+					delete(s.Nodes, old)
 				}
-				delete(s.Nodes, old)
 			}
-			if _, ok := s.Nodes[ids[chosen]]; !ok {
+			if len(s.Nodes) < 8 {
 				s.Nodes[ids[chosen]] = &record{}
 			}
 		}
@@ -901,14 +1152,29 @@ func (e *Engine) PickWithScope(domain string, bucket int, candidates []Candidate
 			r.TrialUntil[bucket] = now.Add(10 * time.Second)
 		}
 	}
-	if s != nil && scope != nil && !e.frozen[bucket] && !candidates[chosen].Pinned && ids[chosen] == s.selected(bucket) {
-		s.recent[bucket] = leaseHint{scope, now.Unix(), candidates[chosen].Index, bestScore}
+	// Only shorten a first dial if a distinct, admitted member could
+	// actually take over. Reselection still rechecks current health.
+	backup := -1
+	if !candidates[chosen].Pinned {
+		for i, id := range ids {
+			if id != "" && id != ids[chosen] && !math.IsInf(scores[i], 1) {
+				backup = candidates[i].Index
+				break
+			}
+		}
 	}
-	t := &Ticket{speedKey: speedKey, speedRevision: revision, pinned: candidates[chosen].Pinned, engine: e, node: ids[chosen], site: sid, bucket: bucket, best: bestScore, priority: candidates[chosen].Priority, ipOnly: strings.HasPrefix(domain, "ip:") && sid != ""}
-	return candidates[chosen].Index, e.issue(t, s)
+	if s != nil && scope != nil && !e.frozen[bucket] && !candidates[chosen].Pinned && ids[chosen] == s.selected(bucket) {
+		s.recent[bucket] = leaseHint{scope: scope, second: now.Unix(), index: candidates[chosen].Index, best: bestScore, backup: backup}
+	}
+	t := &Ticket{hasBackup: backup >= 0, speedKey: speedKey, speedRevision: revision, pinned: candidates[chosen].Pinned, engine: e, node: ids[chosen], site: sid, bucket: bucket, best: bestScore, priority: candidates[chosen].Priority}
+	ticket := e.issue(t, s, domain)
+	e.hot.selectionReasons[reason]++
+	return candidates[chosen].Index, ticket
 }
 
-func (e *Engine) issue(t *Ticket, s *site) *Ticket {
+func (e *Engine) issue(t *Ticket, s *site, domain string) *Ticket {
+	t.ipOnly = t.site != "" && strings.HasPrefix(domain, "ip:")
+	t.media = isMediaDomain(domain)
 	if t.priority == 0 {
 		t.priority = 1
 	}
@@ -940,7 +1206,7 @@ func (e *Engine) Preview(bucket int, candidates []Candidate) int {
 		}
 		id := e.hash("node", c.ID)
 		n := e.nodes[id]
-		v := n.score(id, bucket, nil, now, 300, p)
+		v := n.scoreFor(id, bucket, nil, now, 300, p, c.probeConfig)
 		if n == nil && c.Probe > 0 {
 			v = clampLatency(c.Probe) * p
 		}
@@ -956,19 +1222,23 @@ func (e *Engine) Preview(bucket int, candidates []Candidate) int {
 // Keep 8-byte fields ahead of the boolean flags so the allocation stays in Go's
 // 112-byte size class.
 type Ticket struct {
-	speedKey                         string
-	node, site                       string
-	engine                           *Engine
-	silentRecord                     *record
-	speedRevision                    uint64
-	seq                              uint64
-	best, priority                   float64
-	firstDelay                       time.Duration
-	silentAt, silentPrevAt           time.Time
-	bucket, silentPrevFails          int
-	ipOnly, measured, pinned, done   bool
-	silent, cancelled, recordApplied bool
+	speedKey                                         string
+	node, site                                       string
+	engine                                           *Engine
+	silentRecord                                     *record
+	silentEpoch                                      uint64
+	speedRevision                                    uint64
+	seq                                              uint64
+	best, priority                                   float64
+	firstDelay                                       time.Duration
+	silentAt, silentPrevAt                           time.Time
+	bucket, silentPrevFails                          int
+	hasBackup, media, ipOnly, measured, pinned, done bool
+	silent, cancelled, recordApplied                 bool
 }
+
+// HasBackup is an immutable hint used only to reserve time for failover.
+func (t *Ticket) HasBackup() bool { return t != nil && t.hasBackup }
 
 func (e *Engine) undoSilentFailure(t *Ticket, s *site) {
 	r := t.silentRecord
@@ -980,23 +1250,19 @@ func (e *Engine) undoSilentFailure(t *Ticket, s *site) {
 		return
 	}
 	b := t.bucket
-	if r.Fails[b] <= 0 {
+	if r.Fails[b] <= 0 || r.failureEpoch[b] != t.silentEpoch {
 		return
 	}
-	acted := false
-	if r.Fails[b] == t.silentPrevFails+1 && !t.silentAt.IsZero() && r.FailureAt[b].Equal(t.silentAt) {
-		r.Fails[b] = t.silentPrevFails
+	if r.Fails[b] == t.silentPrevFails+1 && r.FailureAt[b].Equal(t.silentAt) {
 		r.FailureAt[b] = t.silentPrevAt
-		acted = true
-	} else if r.Fails[b] > t.silentPrevFails+1 {
-		r.Fails[b]--
-		acted = true
 	}
-	if acted {
-		e.stats["silent_revoked"]++
-		e.stats[silentRevokedCounters[b]]++
-		t.recordApplied = false
+	r.Fails[b]--
+	if r.Fails[b] == 0 {
+		r.FailureAt[b] = time.Time{}
 	}
+	e.stats["silent_revoked"]++
+	e.stats[silentRevokedCounters[b]]++
+	t.recordApplied = false
 }
 
 func (e *Engine) confirmBucket(s *site, t *Ticket, now time.Time) {
@@ -1007,10 +1273,7 @@ func (e *Engine) confirmBucket(s *site, t *Ticket, now time.Time) {
 	s.confirmed[b] = t.node
 	s.ConfirmedUntil[b] = now.Add(siteTTL)
 	s.candidateUntil[b] = time.Time{}
-	if !s.preferredConfirmed || s.Preferred == "" {
-		s.Preferred = t.node
-		s.preferredConfirmed = true
-	}
+	s.refreshPreferred(now)
 }
 
 func (t *Ticket) Response(d time.Duration) {
@@ -1025,6 +1288,9 @@ func (t *Ticket) Response(d time.Duration) {
 	}
 	t.done = true
 	t.cancelled = true
+	if t.silent {
+		e.events.remove(e.events.silent[t])
+	}
 	t.firstDelay = d
 	now := e.now()
 	e.settle(now)
@@ -1062,27 +1328,16 @@ func (t *Ticket) Response(d time.Duration) {
 		r := s.Nodes[t.node]
 		if r != nil {
 			r.Real[t.bucket].add(clampLatency(d), now)
-			r.Fails[t.bucket] = 0
-			r.TrialUntil[t.bucket] = time.Time{}
+			if !t.silent {
+				r.Fails[t.bucket] = 0
+				r.TrialUntil[t.bucket] = time.Time{}
+				r.failureEpoch[t.bucket]++
+			}
 		}
 		if s.selected(t.bucket) == t.node {
 			e.confirmBucket(s, t, now)
 			e.touchSite(s, now)
-			window := now.Unix() / 10
-			if window != s.SlowWindow[t.bucket] {
-				if !s.slowAt[t.bucket].IsZero() && now.Sub(s.slowAt[t.bucket]) > siteSlowWindow {
-					s.Slow[t.bucket] = 0
-					s.slowAt[t.bucket] = time.Time{}
-				}
-				s.SlowWindow[t.bucket] = window
-				if clampLatency(d)*t.priority > t.best+math.Max(50, t.best*.25) {
-					s.Slow[t.bucket]++
-					s.slowAt[t.bucket] = now
-				} else {
-					s.Slow[t.bucket] = 0
-					s.slowAt[t.bucket] = time.Time{}
-				}
-			}
+			s.observeSlow(t.bucket, now, sample*t.priority > t.best+math.Max(50, t.best*.25), t.media, sample)
 		}
 	}
 }
@@ -1144,6 +1399,7 @@ func (t *Ticket) fail(silent bool) {
 				prevAt := r.FailureAt[t.bucket]
 				if now.Sub(prevAt) >= failurePenaltyWindow {
 					prevFails = 0
+					r.failureEpoch[t.bucket]++
 					r.Fails[t.bucket] = 0
 				}
 				r.Fails[t.bucket]++
@@ -1151,6 +1407,7 @@ func (t *Ticket) fail(silent bool) {
 				t.recordApplied = true
 				if silent && t.silentRecord == nil {
 					t.silentRecord = r
+					t.silentEpoch = r.failureEpoch[t.bucket]
 					t.silentPrevFails = prevFails
 					t.silentPrevAt = prevAt
 					t.silentAt = now
@@ -1231,19 +1488,6 @@ func (t *Ticket) Missing(reason string) {
 	}
 	t.engine.missing[missingReasonIndex(reason)].Add(1)
 }
-func (e *Engine) ObserveProbe(id string, bucket int, latency time.Duration) {
-	if !validBucket(bucket) || id == "" || latency <= 0 {
-		return
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	now := e.now()
-	e.settle(now)
-	if !e.frozen[bucket] {
-		e.node(e.hash("node", id), now).Probe[bucket].add(clampLatency(latency), now)
-		e.stats["probe_samples"]++
-	}
-}
 
 var bucketNames = [4]string{"tcp4", "tcp6", "udp4", "udp6"}
 var selectionCounters = [4]string{"selections_tcp4", "selections_tcp6", "selections_udp4", "selections_udp6"}
@@ -1292,7 +1536,7 @@ func (e *Engine) rollbackFreezeRecords(bucket int, now time.Time) {
 		site, node string
 	}
 	seen := map[recordKey]bool{}
-	for _, v := range e.events {
+	for v := e.events.first; v != nil; v = v.next {
 		if v.Bucket != bucket || !v.Failed || !v.recordSet || v.Ticket == nil || v.Ticket.cancelled {
 			continue
 		}
@@ -1332,7 +1576,7 @@ func (e *Engine) rollbackFreezeRecords(bucket int, now time.Time) {
 // window.
 func (e *Engine) rollbackFreezeFlake(bucket int, now time.Time) {
 	var seen []string
-	for _, v := range e.events {
+	for v := e.events.first; v != nil; v = v.next {
 		if v.Bucket != bucket || !v.Failed || !v.flakeSet || v.Ticket.cancelled {
 			continue
 		}
@@ -1359,29 +1603,6 @@ func (e *Engine) rollbackFreezeFlake(bucket int, now time.Time) {
 
 const failureEventRetention = 30 * time.Second
 
-// Only the threshold number of distinct identities is needed. Keep the
-// scratch space bounded even under a large simultaneous outage.
-type outageEvidence struct {
-	nodes [3]string
-	sites [2]string
-	bad   int
-}
-
-func addDistinct(ids []string, id string) {
-	if id == "" || ids[len(ids)-1] != "" {
-		return
-	}
-	for i, seen := range ids {
-		if seen == id {
-			return
-		}
-		if seen == "" {
-			ids[i] = id
-			return
-		}
-	}
-}
-
 // recordFreezeEvidence snapshots the composition of one triggering outage
 // window. It stores only aggregate counts; identities remain keyed hashes and
 // are never exported.
@@ -1389,7 +1610,7 @@ func (e *Engine) recordFreezeEvidence(bucket int, now time.Time) {
 	nodes := map[string]struct{}{}
 	sites := map[string]struct{}{}
 	failures, silent, hard, ipSilent := 0, 0, 0, 0
-	for _, v := range e.events {
+	for v := e.events.first; v != nil; v = v.next {
 		if v.Bucket != bucket || v.Ticket == nil || v.Ticket.cancelled {
 			continue
 		}
@@ -1416,15 +1637,7 @@ func (e *Engine) recordFreezeEvidence(bucket int, now time.Time) {
 			sites[v.Site] = struct{}{}
 		}
 	}
-	successes := 0
-	for _, v := range e.successes[bucket] {
-		if v.At.IsZero() {
-			continue
-		}
-		if age := now.Sub(v.At); age >= 0 && age < 10*time.Second {
-			successes += v.Count
-		}
-	}
+	successes := e.successes[bucket].count(now)
 	suffix := "_" + bucketNames[bucket]
 	e.stats["freeze_evidence_windows"+suffix]++
 	e.stats["freeze_evidence_failures"+suffix] += uint64(failures)
@@ -1438,9 +1651,6 @@ func (e *Engine) recordFreezeEvidence(bucket int, now time.Time) {
 
 func (e *Engine) note(t *Ticket, failed bool, now time.Time) {
 	if failed {
-		e.events = slices.DeleteFunc(e.events, func(v event) bool {
-			return now.Sub(v.At) >= failureEventRetention || v.Ticket.cancelled
-		})
 		ev := event{At: now, Node: t.node, Site: t.site, Bucket: t.bucket, Failed: true, Silent: t.silent, IPOnly: t.ipOnly, Ticket: t}
 		if !e.frozen[t.bucket] && !t.silent && t.node != "" {
 			if n := e.nodes[t.node]; n != nil {
@@ -1462,42 +1672,15 @@ func (e *Engine) note(t *Ticket, failed bool, now time.Time) {
 				}
 			}
 		}
-		e.events = append(e.events, ev)
-		if len(e.events) > 8192 {
-			e.events = e.events[len(e.events)-8192:]
-		}
-		// A frozen bucket may simply be idle. Count concurrent evidence,
-		// never the number of buckets still awaiting recovery.
-		var evidence [4]outageEvidence
-		for _, v := range e.events {
-			if now.Sub(v.At) >= 10*time.Second || v.Ticket.cancelled {
-				continue
-			}
-			if v.Silent && v.IPOnly {
-				// Pure-IP silence has no service attribution. Do not let one
-				// source category alone satisfy the cross-site outage gate.
-				continue
-			}
-			x := &evidence[v.Bucket]
-			x.bad++
-			addDistinct(x.nodes[:], v.Node)
-			addDistinct(x.sites[:], v.Site)
-		}
+		e.events.add(&ev)
+		// A frozen bucket may be idle. Only concurrent evidence counts.
 		active := 0
 		var activeBuckets [4]bool
-		for b, x := range evidence {
-			if x.nodes[2] == "" || x.sites[1] == "" {
+		for b, x := range e.events.buckets {
+			if len(x.nodes) < 3 || len(x.sites) < 2 {
 				continue
 			}
-			total := x.bad
-			for _, v := range e.successes[b] {
-				if v.At.IsZero() {
-					continue
-				}
-				if age := now.Sub(v.At); age >= 0 && age < 10*time.Second {
-					total += v.Count
-				}
-			}
+			total := x.bad + e.successes[b].count(now)
 			if x.bad*5 < total*4 {
 				continue
 			}
@@ -1532,14 +1715,7 @@ func (e *Engine) note(t *Ticket, failed bool, now time.Time) {
 		return
 	}
 	second := now.Unix()
-	slot := int(second % 10)
-	v := &e.successes[t.bucket][slot]
-	if v.Second != second {
-		*v = successBin{At: now, Second: second}
-	} else {
-		v.At = now
-	}
-	v.Count++
+	e.successes[t.bucket].add(now)
 	if !e.frozen[t.bucket] {
 		return
 	}
@@ -1564,7 +1740,7 @@ func (e *Engine) note(t *Ticket, failed bool, now time.Time) {
 		e.stats["recoveries"]++
 		e.stats["frozen_ms_"+bucketNames[t.bucket]] += elapsedMillis(e.frozenSince[t.bucket], now)
 		e.frozenSince[t.bucket] = time.Time{}
-		e.events = slices.DeleteFunc(e.events, func(v event) bool { return v.Bucket == t.bucket })
+		e.events.clearBucket(t.bucket)
 	}
 }
 
@@ -1606,7 +1782,7 @@ func (e *Engine) failedMultipleSitesBatch(due []settleCandidate) []bool {
 		queries[k] = append(queries[k], settleQuery{c.at, i})
 	}
 	points := make(map[failureEventKey][]settlePoint)
-	for _, v := range e.events {
+	for v := e.events.first; v != nil; v = v.next {
 		if !v.Failed || v.Site == "" || v.Ticket == nil || v.Ticket.cancelled || (v.Silent && v.IPOnly) {
 			continue
 		}
@@ -1714,6 +1890,11 @@ func (e *Engine) Stats() map[string]uint64 {
 		for b, n := range e.hot.selectionBuckets {
 			if n > 0 {
 				out[selectionCounters[b]] = n
+			}
+		}
+		for i, n := range e.hot.selectionReasons {
+			if n > 0 {
+				out[selectionReasonNames[i]] = n
 			}
 		}
 	}

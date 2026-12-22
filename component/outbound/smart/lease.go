@@ -12,12 +12,20 @@ type leaseHint struct {
 	scope  *LeaseScope
 	second int64
 	index  int
+	backup int
 	best   float64
+}
+
+func (r *record) cooling(b int, now time.Time) bool {
+	return r != nil && r.Fails[b] >= 2 && (now.Sub(r.FailureAt[b]) < time.Minute || now.Before(r.TrialUntil[b]))
 }
 
 func (s *site) selected(bucket int) string {
 	if id := s.Exceptions[bucket]; id != "" {
 		return id
+	}
+	if !s.preferredConfirmed {
+		return ""
 	}
 	return s.Preferred
 }
@@ -72,6 +80,11 @@ func (e *Engine) Reuse(domain string, b int, scope *LeaseScope, admit func(int) 
 	e.touchSite(s, now)
 	n.Used = now
 	e.hot.leaseHits++
-	t := &Ticket{engine: e, site: sid, node: id, bucket: b, best: h.best, priority: c.Priority, speedKey: key, speedRevision: revision}
-	return h.index, e.issue(t, s)
+	hasBackup := false
+	if h.backup >= 0 {
+		alt, alive := admit(h.backup)
+		hasBackup = alive && alt.Index == h.backup && !alt.Pinned && alt.ID != c.ID && !s.Nodes[e.hash("node", alt.ID)].cooling(b, now)
+	}
+	t := &Ticket{hasBackup: hasBackup, engine: e, site: sid, node: id, bucket: b, best: h.best, priority: c.Priority, speedKey: key, speedRevision: revision}
+	return h.index, e.issue(t, s, domain)
 }

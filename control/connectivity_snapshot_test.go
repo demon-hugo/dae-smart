@@ -46,6 +46,7 @@ func TestConnectivitySnapshotPreservesAdmissionPolicy(t *testing.T) {
 		for _, policy := range []consts.DialerSelectionPolicy{
 			consts.DialerSelectionPolicy_Random,
 			consts.DialerSelectionPolicy_Fixed,
+			consts.DialerSelectionPolicy_Smart,
 			consts.DialerSelectionPolicy_MinLastLatency,
 			consts.DialerSelectionPolicy_MinAverage10Latencies,
 			consts.DialerSelectionPolicy_MinMovingAverageLatencies,
@@ -58,7 +59,8 @@ func TestConnectivitySnapshotPreservesAdmissionPolicy(t *testing.T) {
 						d.ReportUnavailableForced(key.NetworkType(), stderrors.New("offline"))
 					}
 				}
-				optimistic := mode != consts.DialMode_Ip || policy == consts.DialerSelectionPolicy_Random || policy == consts.DialerSelectionPolicy_Fixed
+				optimistic := mode != consts.DialMode_Ip || policy == consts.DialerSelectionPolicy_Random ||
+					policy == consts.DialerSelectionPolicy_Fixed || policy == consts.DialerSelectionPolicy_Smart
 				published := make(map[uint32]bool)
 				publish := func(id uint8, alive bool, nt *dialer.NetworkType) {
 					published[outboundConnectivityMapKey(id, nt)] = alive
@@ -89,6 +91,36 @@ func TestConnectivitySnapshotPreservesAdmissionPolicy(t *testing.T) {
 				})
 			})
 		}
+	}
+}
+
+func TestSmartConnectivityAfterClearingOverrideWhileOffline(t *testing.T) {
+	plane, group, dialers := newConnectivitySnapshotTestPlane(t, consts.DialMode_Ip, consts.DialerSelectionPolicy_Smart)
+	tcp4 := &dialer.NetworkType{L4Proto: consts.L4ProtoStr_TCP, IpVersion: consts.IpVersionStr_4}
+	if _, err := group.SetOverride(outbound.SelectionNetworkTCP, 0); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range dialers {
+		d.ReportUnavailableForced(tcp4, stderrors.New("offline"))
+	}
+	if _, err := group.ClearOverride(outbound.SelectionNetworkTCP); err != nil {
+		t.Fatal(err)
+	}
+	var admitted bool
+	plane.publishOutboundConnectivity(1, group, func(_ uint8, alive bool, nt *dialer.NetworkType) {
+		if nt.HealthKey() == tcp4.HealthKey() {
+			admitted = alive
+		}
+	})
+	if !admitted {
+		t.Fatal("clearing the override would strand TCP4 after Smart recovers")
+	}
+	if d, _, err := group.Select(tcp4, true); d != nil || !stderrors.Is(err, outbound.ErrNoAliveDialer) {
+		t.Fatalf("Smart should reject all offline members, got %v, %v", d, err)
+	}
+	dialers[0].MarkAliveForReloadFallback(tcp4)
+	if d, _, err := group.Select(tcp4, true); d != dialers[0] || err != nil {
+		t.Fatalf("recovered member not selected: %v, %v", d, err)
 	}
 }
 

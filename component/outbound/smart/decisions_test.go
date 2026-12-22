@@ -205,6 +205,9 @@ func TestSiteRecordEvictionKeepsRecent(t *testing.T) {
 	}
 	_, tk := e.Pick("example.com", 0, nodes[:1])
 	tk.Response(10 * time.Millisecond)
+	// Keep the original preference live in another bucket while TCP4 rotates.
+	_, udp := e.Pick("example.com", 2, nodes[:1])
+	udp.Response(10 * time.Millisecond)
 	for i := 1; i < len(nodes); i++ {
 		*now = now.Add(time.Second)
 		_, tk := e.Pick("example.com", 0, nodes[i:i+1])

@@ -37,7 +37,10 @@ type envelope struct {
 }
 
 func secureOpen(root *os.Root, name string, flags int) (*os.File, error) {
-	f, err := root.OpenFile(name, flags|syscall.O_NOFOLLOW, 0600)
+	// O_NONBLOCK prevents a FIFO or other special file from blocking startup
+	// or reload before Stat can reject it as non-regular. Regular files are
+	// unaffected by O_NONBLOCK.
+	f, err := root.OpenFile(name, flags|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
 	if err != nil {
 		return nil, err
 	}
@@ -153,8 +156,16 @@ func (e *Engine) Open(dir, group string) error {
 		if !digestID(id) || n == nil || n.Used.After(now.Add(time.Minute)) {
 			return fail(errors.New("invalid smart node state"))
 		}
+		if len(n.Probes) > maxProbeSamples {
+			return fail(errors.New("excessive smart probe history"))
+		}
+		for _, p := range n.Probes {
+			if !validBucket(p.Bucket) || (p.Config != "" && !digestID(p.Config)) || p.Average.At.After(now.Add(time.Minute)) || p.Average.Value < 0 || p.Average.Value > 5000 {
+				return fail(errors.New("invalid smart probe"))
+			}
+		}
 		for b := 0; b < 4; b++ {
-			for _, a := range []average{n.Real[b], n.Probe[b], n.Jitter[b], n.Loss[b]} {
+			for _, a := range []average{n.Real[b], n.Jitter[b], n.Loss[b]} {
 				if a.At.After(now.Add(time.Minute)) || a.Value < 0 || a.Value > 5000 {
 					return fail(errors.New("invalid smart sample"))
 				}
@@ -276,36 +287,13 @@ func (e *Engine) initLoadedSite(s *site, now time.Time) {
 			}
 		}
 	}
-	first := ""
-	preferredOK := false
-	for b := 0; b < 4; b++ {
-		if s.confirmed[b] != "" && s.ConfirmedUntil[b].After(now) {
-			s.Exceptions[b] = s.confirmed[b]
-			if first == "" {
-				first = s.confirmed[b]
-			}
-			if s.confirmed[b] == s.Preferred {
-				preferredOK = true
-			}
-		} else {
-			s.confirmed[b] = ""
-			s.ConfirmedUntil[b] = time.Time{}
-			s.Exceptions[b] = ""
-		}
-	}
-	if first == "" {
-		s.Confirmed = false
-		s.preferredConfirmed = false
+	s.Exceptions = s.confirmed
+	s.refreshPreferred(now)
+	if !s.Confirmed {
 		// Unknown legacy confirmation falls back to a short provisional lease.
 		if maxUntil := now.Add(10 * time.Second); s.Until.After(maxUntil) {
 			s.Until = maxUntil
 		}
-		return
-	}
-	s.Confirmed = true
-	s.preferredConfirmed = true
-	if !preferredOK {
-		s.Preferred = first
 	}
 }
 
@@ -325,6 +313,7 @@ func (e *Engine) Save() error {
 	snap := snapshot{Version: 1, At: now, Nodes: map[string]*node{}, Sites: map[string]*site{}}
 	for id, n := range e.nodes {
 		copy := *n
+		copy.Probes = slices.Clone(n.Probes)
 		copy.Failure = [4]float64{}
 		copy.FailureAt = [4]time.Time{}
 		snap.Nodes[id] = &copy
@@ -345,26 +334,20 @@ func (e *Engine) Save() error {
 		copy.recent = [4]leaseHint{}
 		copy.ConfirmedUntil = [4]time.Time{}
 		copy.Exceptions = [4]string{}
-		firstConfirmed := ""
-		preferredConfirmed := false
-		for b := 0; b < 4; b++ {
-			if s.confirmed[b] == "" || !now.Before(s.ConfirmedUntil[b]) {
+		copy.Preferred = s.livePreferred(now)
+		if copy.Preferred == "" {
+			continue
+		}
+		copy.Until = time.Time{}
+		for b, id := range s.confirmed {
+			if id == "" || !now.Before(s.ConfirmedUntil[b]) {
 				continue
 			}
 			copy.ConfirmedUntil[b] = s.ConfirmedUntil[b]
-			copy.Exceptions[b] = s.confirmed[b]
-			if firstConfirmed == "" {
-				firstConfirmed = s.confirmed[b]
+			copy.Exceptions[b] = id
+			if copy.Until.Before(s.ConfirmedUntil[b]) {
+				copy.Until = s.ConfirmedUntil[b]
 			}
-			if s.confirmed[b] == s.Preferred {
-				preferredConfirmed = true
-			}
-		}
-		if firstConfirmed == "" {
-			continue
-		}
-		if !preferredConfirmed {
-			copy.Preferred = firstConfirmed
 		}
 		copy.Nodes = map[string]*record{}
 		for nid, r := range s.Nodes {

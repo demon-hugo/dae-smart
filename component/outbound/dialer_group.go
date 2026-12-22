@@ -119,9 +119,18 @@ func (g *DialerGroup) currentDialerSelection() *dialerSelection {
 func (g *DialerGroup) mutateSelection(fn func(*dialerSelection) bool) uint64 {
 	g.selectionWriteMu.Lock()
 	defer g.selectionWriteMu.Unlock()
-	current := *g.currentDialerSelection()
+	previous := g.currentDialerSelection()
+	current := *previous
 	if !fn(&current) {
 		return current.revision
+	}
+	// Invalidate both TCP families before publishing the new pin. Waiting
+	// for a pinned request leaves a window for in-flight trials to commit.
+	tcp := selectionSlot(SelectionNetworkTCP)
+	if current.overrides[tcp] >= 0 && current.overrides[tcp] != previous.overrides[tcp] {
+		if s := g.smart.Load(); s != nil {
+			s.engine.CancelSpeedTrials()
+		}
 	}
 	current.revision++
 	g.selection.Store(&current)
@@ -927,15 +936,13 @@ func (g *DialerGroup) publishAliveChange(alive bool, networkType *dialer.Network
 
 	if !isInit {
 		switch set := g.MustGetAliveDialerSet(networkType); {
+		case g.IsSmart():
+			// Smart admits in userspace. Its health set has no min-latency
+			// transition that would reopen an empty kernel slot.
+			alive = true
 		case set != nil:
 			alive = set.Len() > 0
-		case groupPublishesOptimisticAlive(g.GetSelectionPolicy()):
-			// Fixed and Random select in userspace and never need the kernel to
-			// gate admission for the group, so a missing set means "publish
-			// alive" - exactly what the connectivity publication path does for
-			// these policies. Trusting the incoming bool here could write 0 and
-			// strand a perfectly usable group with no probe to repair it
-			// (Fixed has no alive set at all).
+		case g.PublishesOptimisticAlive():
 			alive = true
 		case policyRevalidatesAliveState(g.GetSelectionPolicy()):
 			// Policy needs per-dialer alive state but this network type has no
@@ -988,14 +995,18 @@ func selectionNetworkForL4Proto(proto consts.L4ProtoStr) SelectionNetwork {
 	return SelectionNetworkTCP
 }
 
-// groupPublishesOptimisticAlive reports whether the group's selection policy
-// keeps the kernel outbound-connectivity slot open regardless of per-dialer
-// health. Fixed, Select and Random pick in userspace, so the kernel must
-// always admit flows for the group (mirrors resumeOutboundConnectivityUpdates).
+// PublishesOptimisticAlive keeps live notifications and connectivity snapshots
+// consistent. Smart still checks per-member health and UDP fallback domains
+// in userspace before dialing.
+func (g *DialerGroup) PublishesOptimisticAlive() bool {
+	return groupPublishesOptimisticAlive(g.GetSelectionPolicy())
+}
+
 func groupPublishesOptimisticAlive(policy consts.DialerSelectionPolicy) bool {
 	switch policy {
 	case consts.DialerSelectionPolicy_Fixed,
 		consts.DialerSelectionPolicy_Select,
+		consts.DialerSelectionPolicy_Smart,
 		consts.DialerSelectionPolicy_Random:
 		return true
 	default:
@@ -1003,14 +1014,14 @@ func groupPublishesOptimisticAlive(policy consts.DialerSelectionPolicy) bool {
 	}
 }
 
-// policyRevalidatesAliveState reports whether the policy derives selection from
+// policyRevalidatesAliveState reports whether kernel admission depends on
 // per-dialer alive state, i.e. whether a missing AliveDialerSet makes the
 // notification unsafe to publish. Deliberately distinct from
 // policyNeedsAliveState, which panics on the zero policy value that a
 // still-unpublished selection state reports.
 func policyRevalidatesAliveState(policy consts.DialerSelectionPolicy) bool {
 	switch policy {
-	case consts.DialerSelectionPolicy_Smart, consts.DialerSelectionPolicy_MinLastLatency,
+	case consts.DialerSelectionPolicy_MinLastLatency,
 		consts.DialerSelectionPolicy_MinAverage10Latencies,
 		consts.DialerSelectionPolicy_MinMovingAverageLatencies:
 		return true

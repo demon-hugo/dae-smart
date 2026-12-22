@@ -1134,7 +1134,7 @@ getNew:
 					route:        &routeDecision,
 				}
 
-				res, err := c.chooseProxyDialer(dialParam)
+				res, err := c.chooseProxyDialerContext(ctx, dialParam)
 				if err != nil {
 					if !isUdpDialOptionRetryContext(ctx) {
 						if res != nil {

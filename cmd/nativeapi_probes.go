@@ -15,7 +15,9 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"path"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -923,7 +925,14 @@ func probeHTTP(ctx context.Context, conns *probeConnRegistry, d *dialer.Dialer, 
 		return 0, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode >= 500 {
+	// Mirror the configured health check's status contract: a
+	// generate_<code> probe must answer exactly that status, and other
+	// targets must not return a 5xx error page as a latency sample.
+	if page := path.Base(req.URL.Path); strings.HasPrefix(page, "generate_") {
+		if strconv.Itoa(resp.StatusCode) != strings.TrimPrefix(page, "generate_") {
+			return 0, fmt.Errorf("http probe answered %d", resp.StatusCode)
+		}
+	} else if resp.StatusCode < 200 || resp.StatusCode >= 500 {
 		return 0, fmt.Errorf("http probe answered %d", resp.StatusCode)
 	}
 	return elapsed, nil

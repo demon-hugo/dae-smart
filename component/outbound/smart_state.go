@@ -59,6 +59,13 @@ func (g *DialerGroup) ShareSmartState(dir string) func() error {
 	} else {
 		s.engine = w.engine
 	}
+	// Opening a snapshot may replace the HMAC key, and a reloaded group
+	// shares its predecessor's engine. Bind only to the final writer key.
+	for i := range s.members {
+		if !s.members[i].disabled {
+			s.engine.BindProbeConfig(&s.members[i].candidate, g.Dialers[i].ProbeConfigKey())
+		}
+	}
 	w.refs++
 	return sync.OnceValue(func() error {
 		smartStateMu.Lock()

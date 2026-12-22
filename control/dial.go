@@ -74,6 +74,18 @@ func (r *proxyDialResult) failSmartTicket() {
 	r.SmartTicket.Failure()
 }
 
+// noteSmartOffloadError attributes an offload-time upstream failure to the
+// Smart observation before the userspace observer is installed. Local
+// cancellation, timeout and resource errors are not node failures.
+func (r *proxyDialResult) noteSmartOffloadError(err error) {
+	if r == nil || r.SmartTicket == nil || err == nil || r.SmartTicketUnattributed {
+		return
+	}
+	if stderrors.Is(err, errTCPRelayPrefixFlush) && !isLocalRelayStopError(err) && smartPeerError(err) {
+		r.failSmartTicket()
+	}
+}
+
 func (r *proxyDialResult) smartObservationSink() smartObservationSink {
 	if r == nil || r.SmartTicket == nil {
 		return nil
@@ -139,6 +151,10 @@ func endpointNetworkTypeForSelection(requestedNetworkType *dialer.NetworkType, a
 }
 
 func (c *ControlPlane) chooseProxyDialer(p *proxyDialParam) (*proxyDialResult, error) {
+	return c.chooseProxyDialerContext(context.Background(), p)
+}
+
+func (c *ControlPlane) chooseProxyDialerContext(ctx context.Context, p *proxyDialParam) (*proxyDialResult, error) {
 	outboundIndex := p.Outbound
 	domain := p.Domain
 	src := p.Src
@@ -266,7 +282,7 @@ func (c *ControlPlane) chooseProxyDialer(p *proxyDialParam) (*proxyDialResult, e
 				excluded = append(excluded, d)
 			}
 		}
-		return outbound.SelectSmartExcluding(smartSite, nt, strict, excluded)
+		return outbound.SelectSmartExcludingContext(ctx, smartSite, nt, strict, excluded)
 	}
 	requestedSelectionNetworkType := selectionNetworkType
 	usedOuterFallback := false
@@ -303,22 +319,19 @@ func (c *ControlPlane) chooseProxyDialer(p *proxyDialParam) (*proxyDialResult, e
 	}
 
 	smartTicketUnattributed := false
-	if usedOuterFallback {
-		// Outer family fallback is admission-only for a literal target. The
-		// ticket was issued for the admission family bucket; feedback cannot be
-		// attributed to the real target family bucket, so mark it missing and
-		// suppress feedback instead of polluting the other bucket.
-		var admissionVersion consts.IpVersionStr
-		if admissionNetworkType != nil {
-			admissionVersion = admissionNetworkType.IpVersion
+	if usedOuterFallback || (ticket != nil && p.Network == "udp") {
+		// UDP always writes the original destination literal, even when a
+		// sniffed domain allows inner family fallback. Keep its true family for
+		// MagicNetwork and the endpoint; the other family only admitted the dial.
+		target := requestedSelectionNetworkType
+		if ticket != nil && p.Network == "udp" {
+			target = networkType
 		}
-		if ticket != nil && admissionVersion != "" && admissionVersion != requestedSelectionNetworkType.IpVersion {
+		if ticket != nil && admissionNetworkType != nil && admissionNetworkType.IpVersion != "" && admissionNetworkType.IpVersion != target.IpVersion {
 			ticket.Missing("unknown_network")
 			smartTicketUnattributed = true
 		}
-		// Keep the real requested/target family in the result instead of
-		// letting alternate-family admission rewrite it.
-		selectionNetworkType = endpointNetworkTypeForSelection(requestedSelectionNetworkType, nil)
+		selectionNetworkType = endpointNetworkTypeForSelection(target, nil)
 	} else {
 		selectionNetworkType = endpointNetworkTypeForSelection(selectionNetworkType, admissionNetworkType)
 	}
@@ -351,6 +364,22 @@ func (c *ControlPlane) chooseProxyDialer(p *proxyDialParam) (*proxyDialResult, e
 // smartDialBudget is the shared Smart dial budget. It is a variable so tests
 // can exercise budget exhaustion without waiting the full production window.
 var smartDialBudget = consts.DefaultDialTimeout
+
+// Reserve half the usable time for a distinct fallback on the first
+// Smart dial only. Very short budgets cannot support two useful attempts.
+// This never extends the caller's deadline or changes a single-node dial.
+func smartFirstDeadline(parent context.Context, deadline time.Time, ticket *smart.Ticket) time.Time {
+	if !ticket.HasBackup() {
+		return deadline
+	}
+	if d, ok := parent.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	if left := time.Until(deadline); left >= 500*time.Millisecond {
+		return deadline.Add(-left / 2)
+	}
+	return deadline
+}
 
 // smartDialAttemptFailed reports whether a failed Smart dial attempt should be
 // attributed to the selected node. A cancelled/expired parent context and
@@ -406,7 +435,15 @@ func (c *ControlPlane) routeDial(ctx context.Context, p *proxyDialParam) (netpro
 				return nil, lastRes, lastErr
 			}
 		}
-		res, err := c.chooseProxyDialer(p)
+		var res *proxyDialResult
+		var err error
+		if retrying {
+			selectionCtx, stop := context.WithDeadline(ctx, budget)
+			res, err = c.chooseProxyDialerContext(selectionCtx, p)
+			stop()
+		} else {
+			res, err = c.chooseProxyDialer(p)
+		}
 		if err != nil {
 			if failedSmartTicket != nil && lastErr != nil {
 				// No further distinct candidate is available; report the last
@@ -448,7 +485,11 @@ func (c *ControlPlane) routeDial(ctx context.Context, p *proxyDialParam) (netpro
 		}
 		lastRes = res
 		noDialTime := res.SmartTicket != nil && !time.Now().Before(deadline)
-		dialCtx, cancel := context.WithDeadline(ctx, deadline)
+		attemptDeadline := deadline
+		if !retrying {
+			attemptDeadline = smartFirstDeadline(ctx, deadline, res.SmartTicket)
+		}
+		dialCtx, cancel := context.WithDeadline(ctx, attemptDeadline)
 		if res.SmartTicket != nil {
 			res.SmartStarted = time.Now()
 		}
@@ -463,7 +504,7 @@ func (c *ControlPlane) routeDial(ctx context.Context, p *proxyDialParam) (netpro
 			if !noDialTime && smartDialAttemptFailed(err, expired, ctx) {
 				res.failSmartTicket()
 			}
-			if smartRetries < 2 && !noDialTime && !expired && !smartContextExpired(ctx) &&
+			if smartRetries < 2 && !noDialTime && !smartContextExpired(ctx) &&
 				time.Now().Before(deadline) && !commonerrors.IsCanceledOrClosed(err) &&
 				!isLocalResourceError(err) && !res.Outbound.PinsSelection(selectionSlot(p.Network)) {
 				failedSmartTicket = res.SmartTicket

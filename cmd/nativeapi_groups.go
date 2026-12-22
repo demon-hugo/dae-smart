@@ -460,6 +460,7 @@ func smartDecisionsOf(group *outbound.DialerGroup, snapshot outbound.SmartDecisi
 			v := event.Failures
 			view.Failures = &v
 		}
+		view.TrialRevision = event.TrialRevision
 		out.Events = append(out.Events, view)
 	}
 	return out
@@ -471,6 +472,8 @@ func smartBucketDecisionOf(group *outbound.DialerGroup, decision outbound.SmartB
 	}
 	view := &nativeapi.SmartDecisionBucket{
 		Samples: decision.Samples, Failures: decision.Failures, SlowWindows: decision.Slow, Confirmed: decision.Confirmed,
+		SlowSamples: decision.SlowSamples, SlowCount: decision.SlowCount, SlowRatio: decision.SlowRatio,
+		SlowP50Ms: decision.SlowP50Ms, SlowP95Ms: decision.SlowP95Ms,
 	}
 	if decision.Member >= 0 {
 		view.MemberID = memberIDAt(group, decision.Member)

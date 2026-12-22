@@ -635,6 +635,7 @@ func TestReauditControlP207ReselectBudgetExpiryNoBackupFailureUDP(t *testing.T) 
 	})
 
 	withReviewSmartDialBudget(t, 60*time.Millisecond)
+	beforeEvents := reauditControlEvents(g)
 	beforeFailures := g.SmartStats()["failure_samples"]
 	pool := NewUdpEndpointPool()
 	defer pool.Close()
@@ -644,7 +645,7 @@ func TestReauditControlP207ReselectBudgetExpiryNoBackupFailureUDP(t *testing.T) 
 		Ctx:     context.Background(),
 		Log:     reviewQuietLogger(),
 		Handler: func(*UdpEndpoint, []byte, netip.AddrPort) error { return nil },
-		GetDialOption: func(context.Context) (*DialOption, error) {
+		GetDialOption: func(ctx context.Context) (*DialOption, error) {
 			mu.Lock()
 			calls++
 			call := calls
@@ -652,7 +653,7 @@ func TestReauditControlP207ReselectBudgetExpiryNoBackupFailureUDP(t *testing.T) 
 			if call > 1 {
 				time.Sleep(120 * time.Millisecond)
 			}
-			res, err := cp.chooseProxyDialer(param)
+			res, err := cp.chooseProxyDialerContext(ctx, param)
 			if err != nil {
 				return nil, err
 			}
@@ -673,6 +674,12 @@ func TestReauditControlP207ReselectBudgetExpiryNoBackupFailureUDP(t *testing.T) 
 	require.Zero(t, otherUnderlay.count(), "backup with no remaining dial time must not be dialed")
 	require.EqualValues(t, beforeFailures+1, g.SmartStats()["failure_samples"], "backup with no dial time must not record Failure")
 	require.Zero(t, g.SmartStats()["retries"])
+	require.Equal(t, beforeEvents, reauditControlEvents(g), "expired ranking cannot emit a switch")
+	snap, err := g.SmartDecisions(2, 8, 8)
+	require.NoError(t, err)
+	require.NotEmpty(t, snap.Sites)
+	require.True(t, snap.Sites[0].Buckets[2].Confirmed)
+	require.Equal(t, selectedIdx, snap.Sites[0].Buckets[2].Member)
 }
 
 func TestReauditControlP207AttemptClassificationPriority(t *testing.T) {

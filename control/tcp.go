@@ -332,6 +332,7 @@ func (c *ControlPlane) handleConnWithRoutingResultOwned(
 	}
 
 	if offloadErr != nil {
+		res.noteSmartOffloadError(offloadErr)
 		return fmt.Errorf("handleTCP offloaded relay error: %w", offloadErr)
 	}
 	if !offloaded && offloadReason != "" && c.log.IsLevelEnabled(logrus.DebugLevel) {
