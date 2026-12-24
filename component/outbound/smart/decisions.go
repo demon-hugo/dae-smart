@@ -90,8 +90,23 @@ func (e *Engine) recordDecision(d Decision) {
 // views and learned state stay intact for the next published generation.
 func (e *Engine) ResetDecisionEvents() {
 	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := e.now()
+	e.generation++
 	e.decisions = nil
-	e.mu.Unlock()
+	e.pending = e.pending[:0]
+	e.pendingNext = time.Time{}
+	e.events = failureHistory{}
+	e.successes = [4]successWindow{}
+	e.recovery = [4]recovery{}
+	// In-flight validation/preferences belong to the retired generation.
+	// Keep the learned latency history, but do not let the new generation
+	// inherit an unconfirmed trial decision.
+	for _, s := range e.speeds {
+		if !s.verifyUntil.IsZero() || !s.preferUntil.IsZero() {
+			s.stop(now, 0)
+		}
+	}
 }
 
 // NodeTag returns the keyed node identity used inside Tickets and Decisions.

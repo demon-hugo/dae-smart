@@ -196,6 +196,18 @@ func (g *DialerGroup) SmartProbeRepresentative(index int) int {
 	return s.members[index].probeIndex
 }
 
+// UsableMemberRepresentative returns the enabled member index shared by the
+// API projection, group selection overrides, and manual/periodic probes.
+func (g *DialerGroup) UsableMemberRepresentative(index int) int {
+	if g == nil || index < 0 || index >= len(g.Dialers) || g.Dialers[index] == nil {
+		return -1
+	}
+	if !g.IsSmart() {
+		return index
+	}
+	return g.SmartProbeRepresentative(index)
+}
+
 func (g *DialerGroup) IsSmart() bool {
 	return g != nil && g.GetSelectionPolicy() == consts.DialerSelectionPolicy_Smart
 }
@@ -392,16 +404,37 @@ func (g *DialerGroup) SelectSmartExcludingContext(ctx context.Context, domain st
 		d, l, a, err := g.SelectWithExclusionResult(nt, strict, first)
 		return d, l, a, nil, err
 	}
-	return g.selectSmartContext(ctx, domain, nt, strict, nil, excluded, true)
+	return g.selectSmartContext(ctx, domain, nt, strict, nil, excluded, true, false)
+}
+
+// SelectSmartBorrowedContext performs a failover/fallback-family selection
+// using healthy members from another admission family without mutating the
+// borrowed family's healthy lease or learned site binding.
+func (g *DialerGroup) SelectSmartBorrowedContext(ctx context.Context, domain string, nt *dialer.NetworkType, strict bool) (*dialer.Dialer, time.Duration, *dialer.NetworkType, *smart.Ticket, error) {
+	return g.SelectSmartBorrowedExcludingContext(ctx, domain, nt, strict, nil)
+}
+
+// SelectSmartBorrowedExcludingContext is SelectSmartBorrowedContext with an
+// ordered failover exclusion list.
+func (g *DialerGroup) SelectSmartBorrowedExcludingContext(ctx context.Context, domain string, nt *dialer.NetworkType, strict bool, excluded []*dialer.Dialer) (*dialer.Dialer, time.Duration, *dialer.NetworkType, *smart.Ticket, error) {
+	if !g.IsSmart() || nt.IsDns || nt.IsDnsSemantic() {
+		var first *dialer.Dialer
+		if len(excluded) > 0 {
+			first = excluded[0]
+		}
+		d, l, a, err := g.SelectWithExclusionResult(nt, strict, first)
+		return d, l, a, nil, err
+	}
+	return g.selectSmartContext(ctx, domain, nt, strict, nil, excluded, true, true)
 }
 
 // Keep the requested transport separate from UDP's DNS/TCP admission fallback.
 // Control-plane queries and DNS preview the scores without acquiring a lease.
 func (g *DialerGroup) selectSmart(domain string, nt *dialer.NetworkType, strict bool, excluded *dialer.Dialer, excludedExtra []*dialer.Dialer, learn bool) (*dialer.Dialer, time.Duration, *dialer.NetworkType, *smart.Ticket, error) {
-	return g.selectSmartContext(context.Background(), domain, nt, strict, excluded, excludedExtra, learn)
+	return g.selectSmartContext(context.Background(), domain, nt, strict, excluded, excludedExtra, learn, false)
 }
 
-func (g *DialerGroup) selectSmartContext(ctx context.Context, domain string, nt *dialer.NetworkType, strict bool, excluded *dialer.Dialer, excludedExtra []*dialer.Dialer, learn bool) (*dialer.Dialer, time.Duration, *dialer.NetworkType, *smart.Ticket, error) {
+func (g *DialerGroup) selectSmartContext(ctx context.Context, domain string, nt *dialer.NetworkType, strict bool, excluded *dialer.Dialer, excludedExtra []*dialer.Dialer, learn, borrow bool) (*dialer.Dialer, time.Duration, *dialer.NetworkType, *smart.Ticket, error) {
 	s := g.smart.Load()
 	if s == nil {
 		return nil, 0, nil, nil, ErrNoAliveDialer
@@ -440,7 +473,7 @@ func (g *DialerGroup) selectSmartContext(ctx context.Context, domain string, nt 
 		}
 	}
 	var scope *smart.LeaseScope
-	if learn && domain != "" && pin < 0 && excluded == nil && len(excludedExtra) == 0 {
+	if learn && !borrow && domain != "" && pin < 0 && excluded == nil && len(excludedExtra) == 0 {
 		scope = s.scope
 		bucket := smartBucket(nt)
 		index, ticket := s.engine.Reuse(domain, bucket, scope, func(i int) (smart.Candidate, bool) {
@@ -479,9 +512,13 @@ func (g *DialerGroup) selectSmartContext(ctx context.Context, domain string, nt 
 			requested.IpVersion = (consts.IpVersion_X - nt.IpVersion.ToIpVersionType()).ToIpVersionStr()
 		}
 		bucket := smartBucket(&requested)
+		readOnly := borrow || family != 0
 		types, count := g.selectionNetworkTypes(&requested, p)
 		for j := 0; j < count; j++ {
 			admission := &types[j]
+			if j != 0 {
+				readOnly = true
+			}
 			candidates = candidates[:0]
 			for i, d := range g.Dialers {
 				m := &s.members[i]
@@ -499,7 +536,7 @@ func (g *DialerGroup) selectSmartContext(ctx context.Context, domain string, nt 
 				if pin < 0 && !alive {
 					continue
 				}
-				if learn && bucket < 2 && probeRef != nil {
+				if learn && !readOnly && bucket < 2 && probeRef != nil {
 					idx := admission.Index()
 					if idx >= 0 && idx < len(m.seenProbe) {
 						prevRef := m.seenProbe[idx].Load()
@@ -523,10 +560,22 @@ func (g *DialerGroup) selectSmartContext(ctx context.Context, domain string, nt 
 			var ticket *smart.Ticket
 			if learn {
 				// A fallback health domain or family must never authorize reuse.
-				if family != 0 || j != 0 {
+				if readOnly {
 					scope = nil
 				}
-				index, ticket = s.engine.PickWithScopeContext(ctx, domain, bucket, candidates, scope)
+				if readOnly {
+					if ctx != nil {
+						if err := ctx.Err(); err != nil {
+							return nil, 0, nil, nil, err
+						}
+						if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+							return nil, 0, nil, nil, context.DeadlineExceeded
+						}
+					}
+					index, ticket = s.engine.PickBorrowed(domain, bucket, candidates)
+				} else {
+					index, ticket = s.engine.PickWithScopeContext(ctx, domain, bucket, candidates, scope)
+				}
 				if index < 0 {
 					if err := ctx.Err(); err != nil {
 						return nil, 0, nil, nil, err

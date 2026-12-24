@@ -207,17 +207,23 @@ func newTCPRelayOffloadSession(log *logrus.Logger, fastSock, pauseMap, sentMap *
 	// Drained bytes are recorded explicitly because the tcp_info baselines
 	// below are sampled after the drain.
 	drainedN, err := tcpConnDrainKernelQueue(leftTCP, rightTCP)
-	if err != nil {
-		return nil, fmt.Errorf("%w: drain left kernel queue: %v", errTCPRelayOffloadUnavailable, err)
-	}
 	if drainedN > 0 {
 		rightRecord(int64(drainedN)) // left -> right is upload traffic
 	}
+	if err != nil {
+		if errors.Is(err, errTCPRelayDataDrain) {
+			return nil, fmt.Errorf("drain left kernel queue: %w", err)
+		}
+		return nil, fmt.Errorf("%w: drain left kernel queue: %v", errTCPRelayOffloadUnavailable, err)
+	}
 	drainedN, err = tcpConnDrainKernelQueue(rightTCP, leftTCP)
 	if drainedN > 0 {
-		leftRecord(int64(drainedN)) // Include a partial drain even if the final write failed.
+		leftRecord(int64(drainedN)) // Include a partial write even if the final write failed.
 	}
 	if err != nil {
+		if errors.Is(err, errTCPRelayDataDrain) {
+			return nil, fmt.Errorf("drain right kernel queue: %w", err)
+		}
 		return nil, fmt.Errorf("%w: drain right kernel queue: %v", errTCPRelayOffloadUnavailable, err)
 	}
 
@@ -841,51 +847,85 @@ const (
 )
 
 // tcpConnDrainKernelQueue moves data already sitting in src's kernel receive
-// queue onto dst before the sockmap pair is registered, returning the number
-// of bytes moved. The user-space prefix flush only covers userspace-buffered
-// bytes; early client payload or server-first greetings arrive in the kernel
-// queue instead.
+// queue onto dst before the sockmap pair is registered. It returns the bytes
+// actually written to dst and whether any bytes consumed from src remain
+// unrecoverable after a partial write failure. The caller must abort rather
+// than fall back to the userspace relay when lost is true.
 func tcpConnDrainKernelQueue(src, dst *net.TCPConn) (int, error) {
 	srcFD, err := tcpConnFD(src)
 	if err != nil {
 		return 0, err
 	}
-	total := 0
-	for range tcpOffloadQueueDrainMaxIter {
-		pending, err := tcpConnPendingBytes(src)
-		if err != nil || pending <= 0 {
-			return total, err
+	read := func(buf []byte) (int, error) { return unix.Read(srcFD, buf) }
+	pending := func() (int, error) { return tcpConnPendingBytes(src) }
+	write := func(buf []byte) (int, error) { return dst.Write(buf) }
+	written, lost, err := drainKernelQueue(tcpOffloadQueueDrainMaxIter, tcpOffloadQueueDrainMaxByte, pending, read, write)
+	if err != nil && lost {
+		return written, fmt.Errorf("%w: %w", errTCPRelayDataDrain, err)
+	}
+	return written, err
+}
+
+func drainKernelQueue(
+	maxIter, maxByte int,
+	pending func() (int, error),
+	read func([]byte) (int, error),
+	write func([]byte) (int, error),
+) (written int, lost bool, err error) {
+	totalWritten := 0
+	for range maxIter {
+		nPending, err := pending()
+		if err != nil || nPending <= 0 {
+			return totalWritten, false, err
 		}
-		if pending > tcpOffloadQueueDrainMaxByte-total {
-			return total, fmt.Errorf("kernel queue too large (%d pending)", pending)
+		if nPending > maxByte-totalWritten {
+			return totalWritten, false, fmt.Errorf("kernel queue too large (%d pending)", nPending)
 		}
-		buf := make([]byte, pending)
-		n, err := unix.Read(srcFD, buf)
-		if err != nil {
-			if err == unix.EAGAIN {
+		buf := make([]byte, nPending)
+		nRead, readErr := read(buf)
+		if readErr != nil {
+			if readErr == unix.EAGAIN {
 				continue
 			}
-			return total, err
+			return totalWritten, false, readErr
 		}
-		if n == 0 {
-			return total, nil
+		if nRead == 0 {
+			return totalWritten, false, readErr
 		}
-		written := 0
-		for written < n {
-			w, werr := dst.Write(buf[written:n])
-			if w > 0 {
-				written += w
+		if nRead > len(buf) {
+			nRead = len(buf)
+		}
+		writtenThis := 0
+		var writeErr error
+		for writtenThis < nRead {
+			n, werr := write(buf[writtenThis:nRead])
+			if n < 0 {
+				n = 0
+			}
+			if n > nRead-writtenThis {
+				n = nRead - writtenThis
+			}
+			if n > 0 {
+				writtenThis += n
+				totalWritten += n
 			}
 			if werr != nil {
-				return total, werr
+				writeErr = werr
+				break
 			}
-			if w == 0 {
-				return total, io.ErrShortWrite
+			if n == 0 {
+				writeErr = io.ErrShortWrite
+				break
 			}
 		}
-		total += n
+		if writeErr != nil {
+			return totalWritten, writtenThis < nRead, writeErr
+		}
+		if readErr != nil {
+			return totalWritten, false, readErr
+		}
 	}
-	return total, nil
+	return totalWritten, false, nil
 }
 
 // tcpConnPendingBytes reports the byte count in the socket's kernel receive

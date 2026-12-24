@@ -655,13 +655,39 @@ func (p *UdpEndpointPool) failUdpEndpointDial(key UdpEndpointKey, createOption *
 	if err == nil {
 		return nil, nil
 	}
-	if dialOption != nil {
+	parent := context.Background()
+	if createOption != nil && createOption.Ctx != nil {
+		parent = createOption.Ctx
+	}
+	callerStopped := udpCallerStopped(parent) || stderrors.Is(err, context.Canceled)
+	if dialOption != nil && !callerStopped {
 		reportUdpEndpointDialCreateFailure(key, dialOption, err, true)
 	}
-	if shouldCacheUdpEndpointCreateFailure(err) {
+	if shouldCacheUdpEndpointCreateFailureForContext(parent, err) {
 		p.cacheFailureLocked(key, createOption.Log)
 	}
 	return nil, err
+}
+
+func udpCallerStopped(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	if ctx.Err() != nil {
+		return true
+	}
+	deadline, ok := ctx.Deadline()
+	return ok && !time.Now().Before(deadline)
+}
+
+func shouldCacheUdpEndpointCreateFailureForContext(parent context.Context, err error) bool {
+	if !shouldCacheUdpEndpointCreateFailure(err) || stderrors.Is(err, context.Canceled) {
+		return false
+	}
+	if udpCallerStopped(parent) {
+		return false
+	}
+	return true
 }
 
 // createEndpointLocked dials and registers a new UdpEndpoint under the caller's shard lock.
@@ -689,7 +715,7 @@ func (p *UdpEndpointPool) createEndpointLocked(key UdpEndpointKey, createOption 
 
 	dialOption, err := createOption.GetDialOption(ctx)
 	if err != nil {
-		if shouldCacheUdpEndpointCreateFailure(err) {
+		if shouldCacheUdpEndpointCreateFailureForContext(baseCtx, err) {
 			p.cacheFailureLocked(key, createOption.Log)
 		}
 		return nil, err
@@ -757,7 +783,8 @@ func (p *UdpEndpointPool) createEndpointLocked(key UdpEndpointKey, createOption 
 		goto dialSuccess
 	}
 	if err != nil {
-		if shouldForceMarkUnavailableOnProxyDialError(err) {
+		callerStopped := smartContextExpired(baseCtx) || stderrors.Is(err, context.Canceled)
+		if !callerStopped && shouldForceMarkUnavailableOnProxyDialError(err) {
 			// Keep ordinary policies' existing recovery behavior.
 			reportUdpEndpointDialCreateFailure(key, dialOption, err, false)
 			retryCtx, retryCancel := context.WithTimeout(baseCtx, consts.DefaultDialTimeout)
@@ -888,6 +915,10 @@ func reportUdpEndpointDialCreateFailure(key UdpEndpointKey, dialOption *DialOpti
 
 func shouldCacheUdpEndpointCreateFailure(err error) bool {
 	if err == nil {
+		return false
+	}
+	// Caller cancellation is request lifecycle, not a node/line failure.
+	if stderrors.Is(err, context.Canceled) {
 		return false
 	}
 	// "No alive dialer" is group-level admission state rather than flow-local

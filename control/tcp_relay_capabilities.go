@@ -19,6 +19,11 @@ import (
 // prefix bytes before an eBPF offload session installs its Smart observer.
 var errTCPRelayPrefixFlush = errors.New("tcp relay prefix flush failed")
 
+// errTCPRelayDataDrain marks a failure after bytes were consumed from a
+// kernel receive queue and could not all be written to the peer. Such bytes
+// cannot be recovered by retrying from the userspace relay.
+var errTCPRelayDataDrain = errors.New("tcp relay drained-data write failed")
+
 type relaySegmentSource interface {
 	TakeRelaySegments() [][]byte
 }

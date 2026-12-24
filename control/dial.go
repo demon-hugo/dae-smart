@@ -83,6 +83,10 @@ func (r *proxyDialResult) noteSmartOffloadError(err error) {
 	}
 	if stderrors.Is(err, errTCPRelayPrefixFlush) && !isLocalRelayStopError(err) && smartPeerError(err) {
 		r.failSmartTicket()
+		return
+	}
+	if stderrors.Is(err, errTCPRelayDataDrain) && !isLocalRelayStopError(err) && smartPeerError(err) {
+		r.failSmartTicket()
 	}
 }
 
@@ -255,12 +259,15 @@ func (c *ControlPlane) chooseProxyDialerContext(ctx context.Context, p *proxyDia
 
 	strictIpVersion := dialIp
 	smartSite := smartSelectionSite(domain, dst)
-	selectCandidate := func(nt *dialer.NetworkType, strict bool) (*dialer.Dialer, time.Duration, *dialer.NetworkType, *smart.Ticket, error) {
+	selectCandidate := func(nt *dialer.NetworkType, strict, borrowed bool) (*dialer.Dialer, time.Duration, *dialer.NetworkType, *smart.Ticket, error) {
 		if dst.Port() == 53 {
 			d, latency, selected, err := outbound.SelectWithExclusionResult(nt, strict, p.Excluded)
 			return d, latency, selected, nil, err
 		}
 		if len(p.ExcludedList) == 0 {
+			if borrowed {
+				return outbound.SelectSmartBorrowedContext(ctx, smartSite, nt, strict)
+			}
 			return outbound.SelectSmart(smartSite, nt, strict, p.Excluded)
 		}
 		excluded := make([]*dialer.Dialer, 0, len(p.ExcludedList)+1)
@@ -282,16 +289,19 @@ func (c *ControlPlane) chooseProxyDialerContext(ctx context.Context, p *proxyDia
 				excluded = append(excluded, d)
 			}
 		}
+		if borrowed {
+			return outbound.SelectSmartBorrowedExcludingContext(ctx, smartSite, nt, strict, excluded)
+		}
 		return outbound.SelectSmartExcludingContext(ctx, smartSite, nt, strict, excluded)
 	}
 	requestedSelectionNetworkType := selectionNetworkType
 	usedOuterFallback := false
-	d, _, admissionNetworkType, ticket, err := selectCandidate(selectionNetworkType, strictIpVersion)
+	d, _, admissionNetworkType, ticket, err := selectCandidate(selectionNetworkType, strictIpVersion, false)
 	if stderrors.Is(err, ob.ErrNoAliveDialer) {
 		// Fallback for UDP/TCP: if selection failed (probably due to health check fail),
 		// try the other IP version if strictIpVersion is not absolutely required by domain routing.
 		if altType := alternateNetworkType(selectionNetworkType); altType != nil {
-			d, _, admissionNetworkType, ticket, err = selectCandidate(altType, false)
+			d, _, admissionNetworkType, ticket, err = selectCandidate(altType, false, true)
 			if err == nil {
 				usedOuterFallback = true
 			}

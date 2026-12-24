@@ -85,6 +85,7 @@ func (a *average) fresh(now time.Time) bool {
 
 type node struct {
 	Real      [4]average
+	Media     [4]average
 	Probes    []probeSample `json:",omitempty"`
 	Jitter    [4]average
 	Loss      [4]average
@@ -101,6 +102,7 @@ type record struct {
 
 	TrialUntil [4]time.Time
 	Real       [4]average
+	Media      [4]average
 	Fails      [4]int
 	FailureAt  [4]time.Time
 }
@@ -110,6 +112,9 @@ func (r *record) lastActive() time.Time {
 	for b := 0; b < 4; b++ {
 		if r.Real[b].At.After(latest) {
 			latest = r.Real[b].At
+		}
+		if r.Media[b].At.After(latest) {
+			latest = r.Media[b].At
 		}
 		if r.FailureAt[b].After(latest) {
 			latest = r.FailureAt[b]
@@ -136,6 +141,8 @@ type site struct {
 	Slow           [4]int
 	SlowWindow     [4]int64
 	SwitchAt       [4]time.Time
+	slowStreak     [4][2]int
+	slowClassAt    [4][2]time.Time
 	votes          [4]slowVotes
 	slowAt         [4]time.Time // transient time of the last slow window sample
 	// confirmed tracks the last node that actually confirmed this bucket's
@@ -218,8 +225,15 @@ func slowLatencyIndex(ms float64) int {
 }
 
 type slowVotes struct {
-	base    int
+	base    [2]int
 	classes [2]categoryVotes
+	applied [2]bool
+	lastAt  time.Time
+}
+
+func (v *slowVotes) hasSamples() bool {
+	return v.classes[slowClassPage].slow+v.classes[slowClassPage].fast+
+		v.classes[slowClassMedia].slow+v.classes[slowClassMedia].fast > 0
 }
 
 const (
@@ -280,43 +294,95 @@ func (v *slowVotes) quantile(p float64) float64 {
 	return 5000
 }
 
-func (v *slowVotes) isSlow() bool {
-	totalSlow, totalFast, activeClasses := 0, 0, 0
+func (v *slowVotes) slowClasses(final bool) (page, media bool) {
+	activeClasses := 0
 	for i := range v.classes {
-		c := &v.classes[i]
-		n := c.slow + c.fast
-		if n > 0 {
+		if v.classes[i].slow+v.classes[i].fast > 0 {
 			activeClasses++
 		}
-		totalSlow += c.slow
-		totalFast += c.fast
 	}
-	if totalSlow > totalFast {
-		return true
-	}
-	for i := range v.classes {
-		c := &v.classes[i]
+	classSlow := func(class int) bool {
+		c := &v.classes[class]
 		n := c.slow + c.fast
 		if n == 0 || c.slow <= c.fast {
-			continue
+			return false
 		}
-		if n >= 2 || activeClasses == 1 {
-			return true
+		if class == slowClassMedia {
+			// A single media sample is provisional until more media evidence
+			// arrives or the window closes; page traffic must not turn one
+			// stray media response into a switch.
+			return n >= 2 || (final && activeClasses == 1)
+		}
+		return n >= 2 || activeClasses == 1
+	}
+	return classSlow(slowClassPage), classSlow(slowClassMedia)
+}
+
+func (v *slowVotes) isSlow() bool {
+	page, media := v.slowClasses(false)
+	return page || media
+}
+
+func (s *site) refreshSlowStreak(b int) {
+	maxStreak := 0
+	var latest time.Time
+	for class := range s.slowStreak[b] {
+		if streak := s.slowStreak[b][class]; streak > maxStreak {
+			maxStreak = streak
+		}
+		if s.slowStreak[b][class] > 0 && s.slowClassAt[b][class].After(latest) {
+			latest = s.slowClassAt[b][class]
 		}
 	}
-	return false
+	s.Slow[b] = maxStreak
+	if maxStreak == 0 {
+		s.slowAt[b] = time.Time{}
+	} else {
+		s.slowAt[b] = latest
+	}
+}
+
+func (s *site) rollSlowWindow(b int, now time.Time) {
+	window := now.Unix() / 10
+	if s.SlowWindow[b] == window {
+		return
+	}
+	if s.SlowWindow[b] != 0 {
+		v := &s.votes[b]
+		if v.hasSamples() {
+			pageSlow, mediaSlow := v.slowClasses(true)
+			slowNow := [2]bool{pageSlow, mediaSlow}
+			for class := range v.classes {
+				c := &v.classes[class]
+				if c.slow+c.fast == 0 {
+					continue
+				}
+				if slowNow[class] {
+					if !v.applied[class] {
+						s.slowStreak[b][class] = v.base[class] + 1
+						s.slowClassAt[b][class] = v.lastAt
+					}
+				} else {
+					s.slowStreak[b][class] = 0
+					s.slowClassAt[b][class] = time.Time{}
+				}
+			}
+		}
+	}
+	for class := range s.slowStreak[b] {
+		if s.slowStreak[b][class] > 0 && (s.slowClassAt[b][class].IsZero() || now.Sub(s.slowClassAt[b][class]) > siteSlowWindow) {
+			s.slowStreak[b][class] = 0
+			s.slowClassAt[b][class] = time.Time{}
+		}
+	}
+	s.refreshSlowStreak(b)
+	s.votes[b] = slowVotes{base: s.slowStreak[b]}
+	s.SlowWindow[b] = window
 }
 
 func (s *site) observeSlow(b int, now time.Time, slow bool, media bool, latencyMs float64) {
-	window := now.Unix() / 10
+	s.rollSlowWindow(b, now)
 	v := &s.votes[b]
-	if window != s.SlowWindow[b] {
-		if now.Sub(s.slowAt[b]) > siteSlowWindow {
-			s.Slow[b] = 0
-		}
-		*v = slowVotes{base: s.Slow[b]}
-		s.SlowWindow[b] = window
-	}
 	class := slowClassPage
 	if media {
 		class = slowClassMedia
@@ -327,13 +393,28 @@ func (s *site) observeSlow(b int, now time.Time, slow bool, media bool, latencyM
 		v.classes[class].fast++
 	}
 	v.classes[class].addLatency(latencyMs)
-	if v.isSlow() {
-		s.Slow[b] = v.base + 1
-		s.slowAt[b] = now
-	} else {
-		s.Slow[b] = 0
-		s.slowAt[b] = time.Time{}
+	v.lastAt = now
+	pageSlow, mediaSlow := v.slowClasses(false)
+	slowNow := [2]bool{pageSlow, mediaSlow}
+	for c := range v.classes {
+		classVotes := &v.classes[c]
+		if classVotes.slow+classVotes.fast == 0 {
+			continue
+		}
+		if slowNow[c] {
+			if !v.applied[c] {
+				s.slowStreak[b][c] = v.base[c] + 1
+				v.applied[c] = true
+			}
+			s.slowClassAt[b][c] = now
+		} else if v.applied[c] || classVotes.fast > 0 {
+			s.slowStreak[b][c] = 0
+			s.slowClassAt[b][c] = time.Time{}
+			v.applied[c] = false
+			v.base[c] = 0
+		}
 	}
+	s.refreshSlowStreak(b)
 }
 
 // isMediaDomain separates YouTube's page/video metadata from its video CDN
@@ -432,7 +513,7 @@ type pickBuffers struct {
 type hotStats struct {
 	selections       uint64
 	selectionBuckets [4]uint64
-	selectionReasons [6]uint64
+	selectionReasons [7]uint64
 	responses        uint64
 	responseBuckets  [4]uint64
 	leaseHits        uint64
@@ -445,50 +526,56 @@ const (
 	selectionReasonConnectionFailure
 	selectionReasonSpeedTrial
 	selectionReasonPinned
+	selectionReasonReuse
 )
 
-var selectionReasonNames = [6]string{
+var selectionReasonNames = [7]string{
 	"selection_reason_initial",
 	"selection_reason_sticky",
 	"selection_reason_faster_member",
 	"selection_reason_connection_failure",
 	"selection_reason_speed_trial",
 	"selection_reason_pinned",
+	"selection_reason_reuse",
 }
 
 // Engine owns one group's learning. All entry points are safe concurrently.
 type Engine struct {
-	lookup      [64]*lookupSet
-	recency     list.List // most recently used site ID first
-	lookupMAC   hash.Hash
-	lookupSeeds [2]maphash.Seed
-	lookupInput [320]byte
-	lookupSum   [sha256.Size]byte
-	hot         hotStats
-	scratch     pickBuffers
-	speeds      map[string]*speedState
-	frozenSince [4]time.Time
-	successes   [4]successWindow
-	pendingNext time.Time
-	nodeIDs     map[string]string
-	pruned      time.Time
-	mu          sync.Mutex
-	now         func() time.Time
-	key         [32]byte
-	nodes       map[string]*node
-	sites       map[string]*site
-	events      failureHistory
-	pending     []pending
-	frozen      [4]bool
-	recovery    [4]recovery
-	stats       map[string]uint64
-	retries     atomic.Uint64
-	missing     [len(missingReasonNames)]atomic.Uint64
-	sequence    uint64
-	round       uint64
-	store       *storage
-	group       string
-	decisions   *decisionRing
+	lookup           [64]*lookupSet
+	recency          list.List // most recently used site ID first
+	lookupMAC        hash.Hash
+	lookupSeeds      [2]maphash.Seed
+	lookupInput      [320]byte
+	lookupSum        [sha256.Size]byte
+	hot              hotStats
+	scratch          pickBuffers
+	speeds           map[string]*speedState
+	frozenSince      [4]time.Time
+	successes        [4]successWindow
+	pendingNext      time.Time
+	nodeIDs          map[string]string
+	pruned           time.Time
+	mu               sync.Mutex
+	now              func() time.Time
+	key              [32]byte
+	nodes            map[string]*node
+	sites            map[string]*site
+	events           failureHistory
+	pending          []pending
+	frozen           [4]bool
+	frozenIdle       [4]bool
+	frozenIdleSince  [4]time.Time
+	lastBucketActive [4]time.Time
+	generation       uint64
+	recovery         [4]recovery
+	stats            map[string]uint64
+	retries          atomic.Uint64
+	missing          [len(missingReasonNames)]atomic.Uint64
+	sequence         uint64
+	round            uint64
+	store            *storage
+	group            string
+	decisions        *decisionRing
 }
 
 func New() *Engine {
@@ -548,11 +635,38 @@ func (e *Engine) removeNode(id string) {
 
 func (e *Engine) prune(now time.Time) {
 	for id, s := range e.sites {
-		if !now.Before(s.Until) {
+		if !now.Before(s.Until) && !e.siteHasRetainedFailure(s, now) {
 			e.removeSite(id)
 		}
 	}
 	e.trimSites(maxSites)
+}
+
+// siteHasRetainedFailure keeps an expired candidate lease container alive
+// while a site-record cooldown or decayable failure penalty is still active.
+// The lease deadline remains expired, so only the learned failure state is
+// retained; the next usable selection establishes a fresh lease.
+func (e *Engine) siteHasRetainedFailure(s *site, now time.Time) bool {
+	if s == nil {
+		return false
+	}
+	for _, r := range s.Nodes {
+		if r == nil {
+			continue
+		}
+		for b := 0; b < 4; b++ {
+			if r.cooling(b, now) {
+				return true
+			}
+			if r.Fails[b] > 0 && !r.FailureAt[b].IsZero() {
+				age := now.Sub(r.FailureAt[b])
+				if age >= 0 && age < failurePenaltyWindow {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func (e *Engine) touchSite(s *site, now time.Time) {
@@ -582,6 +696,8 @@ func (e *Engine) bumpSiteBucket(s *site, b int) {
 	s.Slow[b] = 0
 	s.slowAt[b] = time.Time{}
 	s.SlowWindow[b] = 0
+	s.slowStreak[b] = [2]int{}
+	s.slowClassAt[b] = [2]time.Time{}
 	s.votes[b] = slowVotes{}
 }
 
@@ -745,9 +861,15 @@ func (n *node) score(id string, b int, s *site, now time.Time, fallback float64,
 	return n.scoreFor(id, b, s, now, fallback, priority, "")
 }
 func (n *node) scoreFor(id string, b int, s *site, now time.Time, fallback, priority float64, config string) float64 {
+	return n.scoreForClass(id, b, s, now, fallback, priority, config, false)
+}
+func (n *node) scoreForClass(id string, b int, s *site, now time.Time, fallback, priority float64, config string, media bool) float64 {
 	value := fallback
 	if n != nil {
 		r, p := &n.Real[b], n.probe(b, config)
+		if media {
+			r = &n.Media[b]
+		}
 		real, probe := r.fresh(now), p != nil && p.fresh(now)
 		if real && probe {
 			value = .85*r.Value + .15*p.Value
@@ -757,12 +879,16 @@ func (n *node) scoreFor(id string, b int, s *site, now time.Time, fallback, prio
 			value = p.Value
 		}
 		if s != nil {
-			if r := s.Nodes[id]; r != nil {
-				if a := &r.Real[b]; a.Count >= 3 && a.fresh(now) {
+			if rec := s.Nodes[id]; rec != nil {
+				a := &rec.Real[b]
+				if media {
+					a = &rec.Media[b]
+				}
+				if a.Count >= 3 && a.fresh(now) {
 					value = .7*a.Value + .3*value
 				}
-				if fails := r.Fails[b]; fails > 0 {
-					value += decayPenalty(math.Min(2000, float64(fails)*500), now.Sub(r.FailureAt[b]), failurePenaltyWindow)
+				if fails := rec.Fails[b]; fails > 0 {
+					value += decayPenalty(math.Min(2000, float64(fails)*500), now.Sub(rec.FailureAt[b]), failurePenaltyWindow)
 				}
 			}
 		}
@@ -907,8 +1033,9 @@ func (e *Engine) PickWithScopeContext(ctx context.Context, domain string, bucket
 		e.pruned = now
 	}
 	sid, speedKey, label := e.siteIDs(domain, bucket)
+	media := isMediaDomain(domain)
 	s := e.sites[sid]
-	if s != nil && !now.Before(s.Until) {
+	if s != nil && !now.Before(s.Until) && !e.siteHasRetainedFailure(s, now) {
 		e.removeSite(sid)
 		s = nil
 	}
@@ -917,14 +1044,18 @@ func (e *Engine) PickWithScopeContext(ctx context.Context, domain string, bucket
 	}
 	if s != nil {
 		e.expireSiteBuckets(s, now)
+		s.rollSlowWindow(bucket, now)
 		if label != "" {
 			s.label = label
 		}
 	}
 	if s != nil && s.Slow[bucket] > 0 &&
 		(s.slowAt[bucket].IsZero() || now.Sub(s.slowAt[bucket]) > siteSlowWindow) {
-		s.Slow[bucket] = 0
-		s.slowAt[bucket] = time.Time{}
+		for class := range s.slowStreak[bucket] {
+			s.slowStreak[bucket][class] = 0
+			s.slowClassAt[bucket][class] = time.Time{}
+		}
+		s.refreshSlowStreak(bucket)
 	}
 	// Buffers never escape the lock. Tickets keep string values, not slice
 	// elements. Do not retain oversized input or stale invalid candidate IDs.
@@ -965,7 +1096,13 @@ func (e *Engine) PickWithScopeContext(ctx context.Context, domain string, bucket
 			n.addProbe(bucket, c.probeConfig, c.Probe, now)
 			probe = n.probe(bucket, c.probeConfig)
 		}
-		if n.Real[bucket].fresh(now) {
+		if media {
+			if n.Media[bucket].fresh(now) {
+				known = append(known, n.Media[bucket].Value)
+			} else if probe != nil && probe.fresh(now) {
+				known = append(known, probe.Value)
+			}
+		} else if n.Real[bucket].fresh(now) {
 			known = append(known, n.Real[bucket].Value)
 		} else if probe != nil && probe.fresh(now) {
 			known = append(known, probe.Value)
@@ -1006,7 +1143,7 @@ func (e *Engine) PickWithScopeContext(ctx context.Context, domain string, bucket
 		} else {
 			n = e.nodes[ids[i]]
 		}
-		scores[i] = n.scoreFor(ids[i], bucket, s, now, fallback, p, c.probeConfig)
+		scores[i] = n.scoreForClass(ids[i], bucket, s, now, fallback, p, c.probeConfig, media)
 		if scores[i] < bestScore {
 			best = i
 			bestScore = scores[i]
@@ -1154,7 +1291,12 @@ func (e *Engine) PickWithScopeContext(ctx context.Context, domain string, bucket
 	}
 	// Only shorten a first dial if a distinct, admitted member could
 	// actually take over. Reselection still rechecks current health.
-	backup := -1
+	backup, span := -1, 0
+	for i := range candidates {
+		if idx := candidates[i].Index; idx >= 0 && idx+1 > span {
+			span = idx + 1
+		}
+	}
 	if !candidates[chosen].Pinned {
 		for i, id := range ids {
 			if id != "" && id != ids[chosen] && !math.IsInf(scores[i], 1) {
@@ -1164,7 +1306,7 @@ func (e *Engine) PickWithScopeContext(ctx context.Context, domain string, bucket
 		}
 	}
 	if s != nil && scope != nil && !e.frozen[bucket] && !candidates[chosen].Pinned && ids[chosen] == s.selected(bucket) {
-		s.recent[bucket] = leaseHint{scope: scope, second: now.Unix(), index: candidates[chosen].Index, best: bestScore, backup: backup}
+		s.recent[bucket] = leaseHint{scope: scope, second: now.Unix(), index: candidates[chosen].Index, backup: backup, span: span, best: bestScore}
 	}
 	t := &Ticket{hasBackup: backup >= 0, speedKey: speedKey, speedRevision: revision, pinned: candidates[chosen].Pinned, engine: e, node: ids[chosen], site: sid, bucket: bucket, best: bestScore, priority: candidates[chosen].Priority}
 	ticket := e.issue(t, s, domain)
@@ -1181,6 +1323,8 @@ func (e *Engine) issue(t *Ticket, s *site, domain string) *Ticket {
 	if s != nil {
 		t.seq = s.seq[t.bucket]
 	}
+	t.generation = e.generation
+	e.markBucketActivity(t.bucket, e.now())
 	e.hot.selections++
 	e.hot.selectionBuckets[t.bucket]++
 	return t
@@ -1218,6 +1362,139 @@ func (e *Engine) Preview(bucket int, candidates []Candidate) int {
 	return best
 }
 
+// PickBorrowed chooses a candidate using health from a fallback admission
+// family or health domain without mutating site leases, counters, decisions,
+// sequences, or learned samples. The returned ticket still carries the node
+// identity for later unattributed/observational reporting.
+func (e *Engine) PickBorrowed(domain string, bucket int, candidates []Candidate) (int, *Ticket) {
+	if !validBucket(bucket) {
+		return -1, nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := e.now()
+	sid, _, _ := e.siteIDs(domain, bucket)
+	media := isMediaDomain(domain)
+	var s *site
+	if sid != "" {
+		s = e.sites[sid]
+		if s != nil && !now.Before(s.Until) && !e.siteHasRetainedFailure(s, now) {
+			s = nil
+		}
+	}
+	size := len(candidates)
+	ids := make([]string, size)
+	scores := make([]float64, size)
+	type borrowedNode struct {
+		id    string
+		node  *node
+		probe *average
+	}
+	info := make([]borrowedNode, size)
+	known := make([]float64, 0, size)
+	for i, c := range candidates {
+		scores[i] = math.Inf(1)
+		if c.ID == "" || math.IsNaN(c.Priority) || math.IsInf(c.Priority, 0) || c.Priority < 0 {
+			continue
+		}
+		id := e.hash("node", c.ID)
+		n := e.nodes[id]
+		probe := (*average)(nil)
+		if n != nil {
+			probe = n.probe(bucket, c.probeConfig)
+		}
+		if c.Probe > 0 && (probe == nil || !probe.fresh(now)) {
+			var copy node
+			if n != nil {
+				copy = *n
+				copy.Probes = slices.Clone(n.Probes)
+			}
+			copy.addProbe(bucket, c.probeConfig, c.Probe, now)
+			n = &copy
+			probe = n.probe(bucket, c.probeConfig)
+		}
+		ids[i] = id
+		info[i] = borrowedNode{id: id, node: n, probe: probe}
+		if media {
+			if n != nil && n.Media[bucket].fresh(now) {
+				known = append(known, n.Media[bucket].Value)
+			} else if probe != nil && probe.fresh(now) {
+				known = append(known, probe.Value)
+			}
+		} else if n != nil && n.Real[bucket].fresh(now) {
+			known = append(known, n.Real[bucket].Value)
+		} else if probe != nil && probe.fresh(now) {
+			known = append(known, probe.Value)
+		}
+	}
+	fallback := 300.
+	if len(known) > 0 && len(known) < size {
+		sort.Float64s(known)
+		fallback = known[len(known)/2]
+	}
+	preferred := ""
+	activeSelection := false
+	if s != nil {
+		preferred = s.selectedAt(bucket, now)
+		activeSelection = preferred != "" && s.selectionActive(bucket, now)
+	}
+	best, current := -1, -1
+	bestScore := math.Inf(1)
+	for i, c := range candidates {
+		if ids[i] == "" {
+			continue
+		}
+		if s != nil && !c.Pinned && s.Nodes[ids[i]].cooling(bucket, now) {
+			continue
+		}
+		p := c.Priority
+		if p == 0 {
+			p = 1
+		}
+		score := info[i].node.scoreForClass(ids[i], bucket, s, now, fallback, p, c.probeConfig, media)
+		scores[i] = score
+		if score < bestScore {
+			best, bestScore = i, score
+		}
+		if activeSelection && ids[i] == preferred {
+			current = i
+		}
+	}
+	if best < 0 {
+		return -1, nil
+	}
+	chosen := best
+	if current >= 0 {
+		chosen = current
+		if s != nil && s.Slow[bucket] >= 3 && now.Sub(s.SwitchAt[bucket]) >= time.Minute &&
+			scores[current] > bestScore+math.Max(50, bestScore*.25) {
+			chosen = best
+		}
+	}
+	backup := false
+	if !candidates[chosen].Pinned {
+		for i, id := range ids {
+			if id != "" && id != ids[chosen] && !math.IsInf(scores[i], 1) {
+				backup = true
+				break
+			}
+		}
+	}
+	t := &Ticket{
+		hasBackup: backup, engine: e, node: ids[chosen], site: sid, bucket: bucket,
+		best: bestScore, priority: candidates[chosen].Priority, generation: e.generation,
+	}
+	t.ipOnly = t.site != "" && strings.HasPrefix(domain, "ip:")
+	t.media = media
+	if t.priority == 0 {
+		t.priority = 1
+	}
+	if s != nil {
+		t.seq = s.seq[bucket]
+	}
+	return candidates[chosen].Index, t
+}
+
 // Ticket is one connection observation. Silence can be followed by late success.
 // Keep 8-byte fields ahead of the boolean flags so the allocation stays in Go's
 // 112-byte size class.
@@ -1233,6 +1510,7 @@ type Ticket struct {
 	firstDelay                                       time.Duration
 	silentAt, silentPrevAt                           time.Time
 	bucket, silentPrevFails                          int
+	generation                                       uint64
 	hasBackup, media, ipOnly, measured, pinned, done bool
 	silent, cancelled, recordApplied                 bool
 }
@@ -1240,7 +1518,7 @@ type Ticket struct {
 // HasBackup is an immutable hint used only to reserve time for failover.
 func (t *Ticket) HasBackup() bool { return t != nil && t.hasBackup }
 
-func (e *Engine) undoSilentFailure(t *Ticket, s *site) {
+func (e *Engine) undoSilentFailure(t *Ticket, s *site, revoked *event) {
 	r := t.silentRecord
 	if r == nil {
 		return
@@ -1253,6 +1531,7 @@ func (e *Engine) undoSilentFailure(t *Ticket, s *site) {
 	if r.Fails[b] <= 0 || r.failureEpoch[b] != t.silentEpoch {
 		return
 	}
+	e.adjustLaterFailureSnapshots(revoked)
 	if r.Fails[b] == t.silentPrevFails+1 && r.FailureAt[b].Equal(t.silentAt) {
 		r.FailureAt[b] = t.silentPrevAt
 	}
@@ -1263,6 +1542,27 @@ func (e *Engine) undoSilentFailure(t *Ticket, s *site) {
 	e.stats["silent_revoked"]++
 	e.stats[silentRevokedCounters[b]]++
 	t.recordApplied = false
+}
+
+// adjustLaterFailureSnapshots keeps rollback baselines valid after an earlier
+// failure is revoked. Without this, a later event still carries the pre-revoke
+// failure count and freezing would restore failures that are no longer active.
+func (e *Engine) adjustLaterFailureSnapshots(revoked *event) {
+	if revoked == nil || !revoked.Failed || !revoked.recordSet {
+		return
+	}
+	for v := revoked.next; v != nil; v = v.next {
+		if v.Bucket != revoked.Bucket || v.Site != revoked.Site || v.Node != revoked.Node ||
+			!v.Failed || !v.recordSet {
+			continue
+		}
+		if v.prevFails > 0 {
+			v.prevFails--
+		}
+		if v.prevFailAt.Equal(revoked.At) {
+			v.prevFailAt = revoked.prevFailAt
+		}
+	}
 }
 
 func (e *Engine) confirmBucket(s *site, t *Ticket, now time.Time) {
@@ -1286,13 +1586,21 @@ func (t *Ticket) Response(d time.Duration) {
 	if t.done {
 		return
 	}
+	if t.generation != e.generation {
+		t.done = true
+		t.cancelled = true
+		return
+	}
 	t.done = true
 	t.cancelled = true
+	now := e.now()
+	var revoked *event
 	if t.silent {
-		e.events.remove(e.events.silent[t])
+		revoked = e.events.silent[t]
+		e.events.remove(revoked)
 	}
 	t.firstDelay = d
-	now := e.now()
+	e.markBucketActivity(t.bucket, now)
 	e.settle(now)
 	var s *site
 	if t.site != "" {
@@ -1309,7 +1617,7 @@ func (t *Ticket) Response(d time.Duration) {
 	// by this same ticket. It never reclaims an expired lease or clears other
 	// failures.
 	if t.silent {
-		e.undoSilentFailure(t, s)
+		e.undoSilentFailure(t, s, revoked)
 	}
 	if e.frozen[t.bucket] {
 		e.stats["frozen_samples"]++
@@ -1323,11 +1631,17 @@ func (t *Ticket) Response(d time.Duration) {
 		n.Jitter[t.bucket] = average{}
 	}
 	n.Real[t.bucket].add(sample, now)
+	if t.media {
+		n.Media[t.bucket].add(sample, now)
+	}
 	n.Failure[t.bucket] = 0
 	if s != nil && siteValid && !t.pinned {
 		r := s.Nodes[t.node]
 		if r != nil {
 			r.Real[t.bucket].add(clampLatency(d), now)
+			if t.media {
+				r.Media[t.bucket].add(sample, now)
+			}
 			if !t.silent {
 				r.Fails[t.bucket] = 0
 				r.TrialUntil[t.bucket] = time.Time{}
@@ -1363,6 +1677,14 @@ func (t *Ticket) fail(silent bool) {
 	if t.done || t.silent {
 		return
 	}
+	if t.generation != e.generation {
+		if silent {
+			t.silent = true
+		} else {
+			t.done = true
+		}
+		return
+	}
 	if silent {
 		t.silent = true
 		e.stats["silent_samples"]++
@@ -1373,6 +1695,7 @@ func (t *Ticket) fail(silent bool) {
 		e.stats[failureObservedCounters[t.bucket]]++
 	}
 	now := e.now()
+	e.markBucketActivity(t.bucket, now)
 	e.settle(now)
 	var s *site
 	if t.site != "" {
@@ -1435,8 +1758,13 @@ func (t *Ticket) Retrans(ratio float64) {
 	e := t.engine
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if t.generation != e.generation {
+		return
+	}
 	if !e.frozen[t.bucket] {
-		e.node(t.node, e.now()).Loss[t.bucket].add(math.Min(.2, ratio), e.now())
+		now := e.now()
+		e.markBucketActivity(t.bucket, now)
+		e.node(t.node, now).Loss[t.bucket].add(math.Min(.2, ratio), now)
 		e.stats["retrans_samples"]++
 	}
 }
@@ -1500,12 +1828,22 @@ var failureAdoptedCounters = [4]string{"failure_adopted_tcp4", "failure_adopted_
 var failureRevokedCounters = [4]string{"failure_revoked_tcp4", "failure_revoked_tcp6", "failure_revoked_udp4", "failure_revoked_udp6"}
 
 func (e *Engine) freeze(bucket int) {
+	e.freezeMode(bucket, false)
+}
+
+func (e *Engine) freezeMode(bucket int, idle bool) {
 	if e.frozen[bucket] {
 		return
 	}
 	now := e.now()
 	e.frozen[bucket] = true
 	e.frozenSince[bucket] = now
+	e.frozenIdle[bucket] = idle
+	if idle {
+		e.frozenIdleSince[bucket] = now
+	} else {
+		e.frozenIdleSince[bucket] = time.Time{}
+	}
 	e.stats["freeze_events_"+bucketNames[bucket]]++
 	e.rollbackFreezeFlake(bucket, now)
 	e.rollbackFreezeRecords(bucket, now)
@@ -1529,6 +1867,21 @@ func (e *Engine) freeze(bucket int) {
 	}
 }
 
+func (e *Engine) markBucketActivity(bucket int, now time.Time) {
+	if !e.frozen[bucket] {
+		e.lastBucketActive[bucket] = now
+		return
+	}
+	e.lastBucketActive[bucket] = now
+	if e.frozenIdle[bucket] {
+		if !e.frozenIdleSince[bucket].IsZero() {
+			e.stats["frozen_idle_ms_"+bucketNames[bucket]] += elapsedMillis(e.frozenIdleSince[bucket], now)
+		}
+		e.frozenIdle[bucket] = false
+		e.frozenIdleSince[bucket] = time.Time{}
+	}
+}
+
 // rollbackFreezeRecords removes only site-record failure increments applied
 // during the outage window. Pre-existing cooldowns and penalties are kept.
 func (e *Engine) rollbackFreezeRecords(bucket int, now time.Time) {
@@ -1543,15 +1896,16 @@ func (e *Engine) rollbackFreezeRecords(bucket int, now time.Time) {
 		if age := now.Sub(v.At); age < 0 || age >= 10*time.Second {
 			continue
 		}
-		if v.Ticket.recordApplied {
-			v.Ticket.recordApplied = false
-			if v.Silent {
-				e.stats["silent_revoked"]++
-				e.stats[silentRevokedCounters[bucket]]++
-			} else {
-				e.stats["failure_revoked"]++
-				e.stats[failureRevokedCounters[bucket]]++
-			}
+		if !v.Ticket.recordApplied {
+			continue
+		}
+		v.Ticket.recordApplied = false
+		if v.Silent {
+			e.stats["silent_revoked"]++
+			e.stats[silentRevokedCounters[bucket]]++
+		} else {
+			e.stats["failure_revoked"]++
+			e.stats[failureRevokedCounters[bucket]]++
 		}
 		key := recordKey{v.Site, v.Node}
 		if !seen[key] {
@@ -1702,11 +2056,12 @@ func (e *Engine) note(t *Ticket, failed bool, now time.Time) {
 					continue
 				}
 				extended = true
+				idle := e.lastBucketActive[b].IsZero() || now.Sub(e.lastBucketActive[b]) >= 10*time.Second
 				if !activeBuckets[b] {
 					e.stats["global_freeze_collateral"]++
 					e.stats["freeze_collateral_"+bucketNames[b]]++
 				}
-				e.freeze(b)
+				e.freezeMode(b, idle)
 			}
 			if extended {
 				e.stats["global_freezes"]++
@@ -1739,6 +2094,11 @@ func (e *Engine) note(t *Ticket, failed bool, now time.Time) {
 		e.frozen[t.bucket] = false
 		e.stats["recoveries"]++
 		e.stats["frozen_ms_"+bucketNames[t.bucket]] += elapsedMillis(e.frozenSince[t.bucket], now)
+		if e.frozenIdle[t.bucket] {
+			e.stats["frozen_idle_ms_"+bucketNames[t.bucket]] += elapsedMillis(e.frozenIdleSince[t.bucket], now)
+		}
+		e.frozenIdle[t.bucket] = false
+		e.frozenIdleSince[t.bucket] = time.Time{}
 		e.frozenSince[t.bucket] = time.Time{}
 		e.events.clearBucket(t.bucket)
 	}
@@ -1921,8 +2281,30 @@ func (e *Engine) Stats() map[string]uint64 {
 	out["nodes"] = uint64(len(e.nodes))
 	for b, v := range e.frozen {
 		if v {
-			out["frozen_"+bucketNames[b]] = 1
-			out["frozen_ms_"+bucketNames[b]] += elapsedMillis(e.frozenSince[b], e.now())
+			now := e.now()
+			name := bucketNames[b]
+			total := out["frozen_ms_"+name] + elapsedMillis(e.frozenSince[b], now)
+			idle := out["frozen_idle_ms_"+name]
+			if e.frozenIdle[b] {
+				idle += elapsedMillis(e.frozenIdleSince[b], now)
+				out["frozen_idle_"+name] = 1
+			} else {
+				out["frozen_"+name] = 1
+				out["frozen_active_"+name] = 1
+			}
+			out["frozen_ms_"+name] = total
+			if idle > 0 {
+				out["frozen_idle_ms_"+name] = idle
+			}
+			if activeMs := total - min(total, idle); activeMs > 0 {
+				out["frozen_active_ms_"+name] = activeMs
+			}
+		}
+	}
+	for _, name := range bucketNames {
+		total, idle := out["frozen_ms_"+name], out["frozen_idle_ms_"+name]
+		if total > idle {
+			out["frozen_active_ms_"+name] = total - idle
 		}
 	}
 	return out

@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -34,6 +35,69 @@ type snapshot struct {
 type envelope struct {
 	Data json.RawMessage
 	MAC  string
+}
+
+const smartStateBudget = int64(64 << 20)
+
+var stateBudgetMu sync.Mutex
+
+func isSnapshotFileName(name string) bool {
+	if len(name) != 64+len(".json") || !strings.HasSuffix(name, ".json") {
+		return false
+	}
+	_, err := hex.DecodeString(name[:64])
+	return err == nil
+}
+
+// directorySnapshotBytes sums every persisted snapshot in the state directory.
+// A per-file limit alone would allow one large file per Smart group. `replacing`
+// excludes the snapshot that an atomic Save will replace.
+func directorySnapshotBytes(root *os.Root, replacing string) (int64, error) {
+	dir, err := root.Open(".")
+	if err != nil {
+		return 0, err
+	}
+	entries, err := dir.ReadDir(-1)
+	dir.Close()
+	if err != nil {
+		return 0, err
+	}
+	var total int64
+	for _, entry := range entries {
+		name := entry.Name()
+		if !isSnapshotFileName(name) || name == replacing {
+			continue
+		}
+		info, err := root.Lstat(name)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return 0, err
+		}
+		if !info.Mode().IsRegular() {
+			return 0, fmt.Errorf("unsafe smart snapshot entry %s", name)
+		}
+		total += info.Size()
+		if total > smartStateBudget {
+			return total, errors.New("smart state directory exceeds budget")
+		}
+	}
+	return total, nil
+}
+
+func checkSnapshotBudget(root *os.Root, replacing string, replacementSize int64) error {
+	if replacementSize > smartStateBudget {
+		return errors.New("smart snapshot exceeds budget")
+	}
+	total, err := directorySnapshotBytes(root, replacing)
+	if err != nil {
+		return err
+	}
+	if replacementSize > smartStateBudget-total {
+		return errors.New("smart state directory exceeds budget")
+	}
+	return nil
 }
 
 func secureOpen(root *os.Root, name string, flags int) (*os.File, error) {
@@ -114,6 +178,11 @@ func (e *Engine) Open(dir, group string) error {
 	e.lookupMAC = nil
 	clear(e.lookup[:])
 	e.nodeIDs = nil
+	stateBudgetMu.Lock()
+	defer stateBudgetMu.Unlock()
+	if err := checkSnapshotBudget(root, "", 0); err != nil {
+		return fail(err)
+	}
 	file := e.hash("group", group) + ".json"
 	state, err := secureOpen(root, file, os.O_RDONLY)
 	if errors.Is(err, os.ErrNotExist) {
@@ -125,12 +194,12 @@ func (e *Engine) Open(dir, group string) error {
 	if err != nil {
 		return fail(err)
 	}
-	data, err = io.ReadAll(io.LimitReader(state, 64<<20+1))
+	data, err = io.ReadAll(io.LimitReader(state, smartStateBudget+1))
 	state.Close()
 	if err != nil {
 		return fail(err)
 	}
-	if len(data) > 64<<20 {
+	if int64(len(data)) > smartStateBudget {
 		return fail(errors.New("smart snapshot exceeds budget"))
 	}
 	var env envelope
@@ -165,7 +234,7 @@ func (e *Engine) Open(dir, group string) error {
 			}
 		}
 		for b := 0; b < 4; b++ {
-			for _, a := range []average{n.Real[b], n.Jitter[b], n.Loss[b]} {
+			for _, a := range []average{n.Real[b], n.Media[b], n.Jitter[b], n.Loss[b]} {
 				if a.At.After(now.Add(time.Minute)) || a.Value < 0 || a.Value > 5000 {
 					return fail(errors.New("invalid smart sample"))
 				}
@@ -187,6 +256,13 @@ func (e *Engine) Open(dir, group string) error {
 		for nid, r := range s.Nodes {
 			if !digestID(nid) || r == nil {
 				return fail(errors.New("invalid smart site node"))
+			}
+			for b := 0; b < 4; b++ {
+				for _, a := range []average{r.Real[b], r.Media[b]} {
+					if a.At.After(now.Add(time.Minute)) || a.Value < 0 || a.Value > 5000 {
+						return fail(errors.New("invalid smart site sample"))
+					}
+				}
 			}
 		}
 	}
@@ -375,7 +451,7 @@ func (e *Engine) Save() error {
 	if err != nil {
 		return fail(err)
 	}
-	if len(data) > 64<<20 {
+	if int64(len(data)) > smartStateBudget {
 		return fail(errors.New("smart snapshot exceeds budget"))
 	}
 	h := hmac.New(sha256.New, key[:])
@@ -383,6 +459,14 @@ func (e *Engine) Save() error {
 	h.Write(data)
 	data, err = json.Marshal(envelope{data, hex.EncodeToString(h.Sum(nil))})
 	if err != nil {
+		return fail(err)
+	}
+	if int64(len(data)) > smartStateBudget {
+		return fail(errors.New("smart snapshot exceeds budget"))
+	}
+	stateBudgetMu.Lock()
+	defer stateBudgetMu.Unlock()
+	if err := checkSnapshotBudget(st.root, st.file, int64(len(data))); err != nil {
 		return fail(err)
 	}
 	var token [16]byte

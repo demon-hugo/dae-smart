@@ -49,6 +49,10 @@ func (h *speedHistory) add(now time.Time, d time.Duration) {
 	h.Recent = [3]time.Time{h.Recent[1], h.Recent[2], now}
 }
 func (s *speedState) stop(now time.Time, cooldown time.Duration) {
+	s.stopUntil(now, now.Add(cooldown))
+}
+
+func (s *speedState) stopUntil(now, cooldown time.Time) {
 	s.revision++
 	s.siteSeq = 0
 	s.source = ""
@@ -57,7 +61,7 @@ func (s *speedState) stop(now time.Time, cooldown time.Duration) {
 	s.preferUntil = time.Time{}
 	s.first = 0
 	s.slow = [3]speedPoint{}
-	s.cooldown = now.Add(cooldown)
+	s.cooldown = cooldown
 	s.settled = false
 }
 
@@ -77,7 +81,16 @@ func (e *Engine) speedPick(key string, now time.Time, ids []string, scores []flo
 	}
 	if !now.Before(s.verifyUntil) && !now.Before(s.preferUntil) {
 		e.stats["speed_expired"]++
-		s.stop(now, 5*time.Minute)
+		expiry := s.verifyUntil
+		if s.preferUntil.After(expiry) {
+			expiry = s.preferUntil
+		}
+		if expiry.IsZero() {
+			expiry = now
+		}
+		// Cooldown starts when the trial/preference actually expired, not
+		// when another request happens to look at it.
+		s.stopUntil(now, expiry.Add(5*time.Minute))
 		return chosen, s.revision
 	}
 	// The trial belongs to the lease that supplied its slow samples. A

@@ -156,10 +156,14 @@ func groupPolicyOf(policy outbound.DialerSelectionPolicy) nativeapi.GroupPolicy 
 }
 
 // groupMembers projects the group's dialers, keeping one member per node ID.
-// Two subscriptions can carry the same link, which is the same node: the first
-// occurrence owns the index so a member ID always names exactly one dialer.
-func groupMembers(group *outbound.DialerGroup) ([]nativeapi.GroupMember, map[string]int) {
-	members := make([]nativeapi.GroupMember, 0, len(group.Dialers))
+// Two subscriptions can carry the same link, which is the same node: the
+// canonical index is the enabled automatic representative when one exists.
+// Shared with selection overrides and manual probes so all surfaces agree.
+func groupMemberRepresentatives(group *outbound.DialerGroup) ([]string, map[string]int) {
+	if group == nil {
+		return nil, map[string]int{}
+	}
+	order := make([]string, 0, len(group.Dialers))
 	indexByID := make(map[string]int, len(group.Dialers))
 	for i, d := range group.Dialers {
 		property := d.Property()
@@ -167,10 +171,33 @@ func groupMembers(group *outbound.DialerGroup) ([]nativeapi.GroupMember, map[str
 			continue
 		}
 		id := nodeIDOf(property)
-		if _, exists := indexByID[id]; exists {
+		current, seen := indexByID[id]
+		if !seen {
+			order = append(order, id)
+			indexByID[id] = i
+			current = i
+		}
+		if !group.IsSmart() {
 			continue
 		}
-		indexByID[id] = i
+		if rep := group.UsableMemberRepresentative(i); rep >= 0 {
+			if !seen || group.SmartDisabled(current) {
+				indexByID[id] = rep
+			}
+		}
+	}
+	return order, indexByID
+}
+
+func groupMembers(group *outbound.DialerGroup) ([]nativeapi.GroupMember, map[string]int) {
+	order, indexByID := groupMemberRepresentatives(group)
+	members := make([]nativeapi.GroupMember, 0, len(order))
+	for _, id := range order {
+		index := indexByID[id]
+		property := group.Dialers[index].Property()
+		if property == nil {
+			continue
+		}
 		members = append(members, nativeapi.GroupMember{
 			ID:   id,
 			Name: property.Name,

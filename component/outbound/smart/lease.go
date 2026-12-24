@@ -2,7 +2,10 @@
 
 package smart
 
-import "time"
+import (
+	"math"
+	"time"
+)
 
 // LeaseScope identifies one immutable membership and priority configuration.
 // A non-zero size gives each generation a distinct address across hot reloads.
@@ -13,6 +16,7 @@ type leaseHint struct {
 	second int64
 	index  int
 	backup int
+	span   int
 	best   float64
 }
 
@@ -83,8 +87,35 @@ func (e *Engine) Reuse(domain string, b int, scope *LeaseScope, admit func(int) 
 	hasBackup := false
 	if h.backup >= 0 {
 		alt, alive := admit(h.backup)
-		hasBackup = alive && alt.Index == h.backup && !alt.Pinned && alt.ID != c.ID && !s.Nodes[e.hash("node", alt.ID)].cooling(b, now)
+		hasBackup = alive && alt.Index == h.backup && !alt.Pinned && alt.ID != "" && alt.ID != c.ID &&
+			validLeasePriority(alt.Priority) && !s.Nodes[e.hash("node", alt.ID)].cooling(b, now)
+	}
+	if !hasBackup {
+		// A cached backup may have died since this lease was made. Rescan the
+		// same candidate span read-only so remaining live members can still
+		// reserve retry budget.
+		for idx := 0; idx < h.span; idx++ {
+			if idx == h.index || idx == h.backup {
+				continue
+			}
+			alt, alive := admit(idx)
+			if !alive || alt.Index != idx || alt.Pinned || alt.ID == "" || alt.ID == c.ID ||
+				!validLeasePriority(alt.Priority) {
+				continue
+			}
+			if s.Nodes[e.hash("node", alt.ID)].cooling(b, now) {
+				continue
+			}
+			hasBackup = true
+			break
+		}
 	}
 	t := &Ticket{hasBackup: hasBackup, engine: e, site: sid, node: id, bucket: b, best: h.best, priority: c.Priority, speedKey: key, speedRevision: revision}
-	return h.index, e.issue(t, s, domain)
+	ticket := e.issue(t, s, domain)
+	e.hot.selectionReasons[selectionReasonReuse]++
+	return h.index, ticket
+}
+
+func validLeasePriority(priority float64) bool {
+	return !math.IsNaN(priority) && !math.IsInf(priority, 0) && priority >= 0
 }

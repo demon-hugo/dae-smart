@@ -396,14 +396,18 @@ func (d *Dialer) attachBorrowedUdpFanOutLocked(typ *NetworkType, update *collect
 func parseIp46FromList(ip []string) *netutils.Ip46 {
 	ip46 := new(netutils.Ip46)
 	for _, ip := range ip {
-		addr, err := netip.ParseAddr(ip)
+		addr, err := netip.ParseAddr(strings.TrimSpace(ip))
 		if err != nil {
 			continue
 		}
 		if addr.Is4() || addr.Is4In6() {
-			ip46.Ip4 = addr
+			if !ip46.Ip4.IsValid() {
+				ip46.Ip4 = addr
+			}
 		} else if addr.Is6() {
-			ip46.Ip6 = addr
+			if !ip46.Ip6.IsValid() {
+				ip46.Ip6 = addr
+			}
 		}
 	}
 	return ip46

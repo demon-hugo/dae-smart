@@ -387,13 +387,16 @@ func probeNodeMember(plane *control.ControlPlane, nodeID string) (probeMember, b
 		if group == nil {
 			continue
 		}
-		for i, item := range group.Dialers {
-			if item == nil {
+		order, indexByID := groupMemberRepresentatives(group)
+		for _, id := range order {
+			if id != nodeID {
 				continue
 			}
-			if property := item.Property(); property != nil && nodeIDOf(property) == nodeID {
-				return probeMember{id: nodeID, dialer: item, group: group, index: i}, true
+			index := indexByID[id]
+			if index < 0 || index >= len(group.Dialers) || group.Dialers[index] == nil {
+				return probeMember{}, false
 			}
+			return probeMember{id: nodeID, dialer: group.Dialers[index], group: group, index: index}, true
 		}
 	}
 	// Nodes no group selects still appear in the egress runtime and remain
@@ -433,20 +436,18 @@ func probeMembers(plane *control.ControlPlane, request nativeapi.ProbeRequest) (
 		return nil, fmt.Errorf("group not found")
 	}
 	targetDialers := targetGroup.Dialers
-	targetByID := make(map[string]probeMember, len(targetDialers))
-	for i, item := range targetDialers {
-		if item == nil {
+	order, indexByID := groupMemberRepresentatives(targetGroup)
+	targetByID := make(map[string]probeMember, len(order))
+	for _, id := range order {
+		index := indexByID[id]
+		if index < 0 || index >= len(targetDialers) || targetDialers[index] == nil {
 			continue
 		}
-		property := item.Property()
-		if property == nil {
+		item := targetDialers[index]
+		if item.Property() == nil {
 			continue
 		}
-		id := nodeIDOf(property)
-		if _, exists := targetByID[id]; exists {
-			continue
-		}
-		targetByID[id] = probeMember{id: id, dialer: item, group: targetGroup, index: i}
+		targetByID[id] = probeMember{id: id, dialer: item, group: targetGroup, index: index}
 	}
 
 	var selected []string
@@ -459,20 +460,16 @@ func probeMembers(plane *control.ControlPlane, request nativeapi.ProbeRequest) (
 	seen := map[string]struct{}{}
 	members := make([]probeMember, 0, len(selected))
 	addDialers := func() {
-		for i, item := range targetDialers {
-			if item == nil {
-				continue
-			}
-			property := item.Property()
-			if property == nil {
-				continue
-			}
-			id := nodeIDOf(property)
+		for _, id := range order {
 			if _, duplicate := seen[id]; duplicate {
 				continue
 			}
+			item, ok := targetByID[id]
+			if !ok {
+				continue
+			}
 			seen[id] = struct{}{}
-			members = append(members, probeMember{id: id, dialer: item, group: targetGroup, index: i})
+			members = append(members, item)
 		}
 	}
 	for _, value := range selected {
