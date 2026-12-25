@@ -143,13 +143,88 @@ func (e *Engine) Decisions(bucket, siteLimit, eventLimit int) DecisionSnapshot {
 	snap := DecisionSnapshot{At: now}
 	validFilter := validBucket(bucket)
 	if siteLimit > 0 {
-		views := make([]DecisionSite, 0, len(e.sites))
-		for id, s := range e.sites {
-			if !now.Before(s.Until) {
+		type siteRef struct {
+			id   string
+			used time.Time
+		}
+		// Compare in Decisions output order: newer Used first, then SiteID.
+		beforeRef := func(a, b siteRef) bool {
+			if !a.used.Equal(b.used) {
+				return a.used.After(b.used)
+			}
+			return a.id < b.id
+		}
+		sitePresent := func(s *site) bool {
+			for b := 0; b < 4; b++ {
+				if validFilter && b != bucket {
+					continue
+				}
+				nodeID := s.selectedAt(b, now)
+				if nodeID == "" {
+					continue
+				}
+				r := s.Nodes[nodeID]
+				if (nodeID == s.Exceptions[b] && s.Confirmed) ||
+					(r != nil && (r.Real[b].Count > 0 || r.Fails[b] > 0 || s.Slow[b] > 0)) {
+					return true
+				}
+			}
+			return false
+		}
+		top := make([]siteRef, 0, min(siteLimit, len(e.sites)))
+		sorted := false
+		for elem := e.recency.Front(); elem != nil; elem = elem.Next() {
+			id := elem.Value.(string)
+			s := e.sites[id]
+			if s == nil || !now.Before(s.Until) {
 				continue
 			}
-			view := DecisionSite{SiteID: id, Label: s.label, Used: s.Used}
-			present := false
+			if sorted && s.Used.Before(top[len(top)-1].used) {
+				break
+			}
+			if !sitePresent(s) {
+				continue
+			}
+			ref := siteRef{id: id, used: s.Used}
+			if len(top) < siteLimit {
+				top = append(top, ref)
+				if len(top) == siteLimit {
+					slices.SortFunc(top, func(a, b siteRef) int {
+						if beforeRef(a, b) {
+							return -1
+						}
+						if beforeRef(b, a) {
+							return 1
+						}
+						return 0
+					})
+					sorted = true
+				}
+				continue
+			}
+			if !beforeRef(ref, top[len(top)-1]) {
+				continue
+			}
+			top[len(top)-1] = ref
+			for i := len(top) - 1; i > 0 && beforeRef(top[i], top[i-1]); i-- {
+				top[i], top[i-1] = top[i-1], top[i]
+			}
+		}
+		if !sorted {
+			slices.SortFunc(top, func(a, b siteRef) int {
+				if beforeRef(a, b) {
+					return -1
+				}
+				if beforeRef(b, a) {
+					return 1
+				}
+				return 0
+			})
+		}
+		views := make([]DecisionSite, 0, len(top))
+		for _, ref := range top {
+			s := e.sites[ref.id]
+			view := DecisionSite{SiteID: ref.id, Label: s.label, Used: s.Used}
 			for b := 0; b < 4; b++ {
 				if validFilter && b != bucket {
 					continue
@@ -182,29 +257,8 @@ func (e *Engine) Decisions(bucket, siteLimit, eventLimit int) DecisionSnapshot {
 					bv.Failures = r.Fails[b]
 				}
 				view.Buckets[b] = bv
-				present = true
 			}
-			if present {
-				views = append(views, view)
-			}
-		}
-		slices.SortFunc(views, func(a, b DecisionSite) int {
-			if !a.Used.Equal(b.Used) {
-				if a.Used.After(b.Used) {
-					return -1
-				}
-				return 1
-			}
-			if a.SiteID < b.SiteID {
-				return -1
-			}
-			if a.SiteID > b.SiteID {
-				return 1
-			}
-			return 0
-		})
-		if len(views) > siteLimit {
-			views = views[:siteLimit]
+			views = append(views, view)
 		}
 		snap.Sites = views
 	}
