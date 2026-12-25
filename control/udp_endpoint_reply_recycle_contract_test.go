@@ -8,6 +8,7 @@ package control
 import (
 	"net/netip"
 	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"testing"
@@ -22,6 +23,18 @@ import (
 // Put one array into the pool twice, and pool.Put buckets by cap without being
 // idempotent, so two consumers would later receive the same array.
 func TestSenderStopRecycleDoesNotDoubleRelease(t *testing.T) {
+	// Other tests can leave read loops finishing asynchronously. Isolate the
+	// mutable release-counting seam so it cannot race those unrelated loops.
+	const helperEnv = "DAE_TEST_UDP_REPLY_RECYCLE"
+	if os.Getenv(helperEnv) != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.count=1", "-test.timeout=10s")
+		cmd.Env = append(os.Environ(), helperEnv+"=1")
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("release-counting subprocess failed:\n%s", output)
+		}
+		return
+	}
 	const size = 1 << 14
 	buf := pool.GetFullCap(size)
 

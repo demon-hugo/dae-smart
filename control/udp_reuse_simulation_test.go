@@ -336,6 +336,7 @@ func TestHandlePkt_ProxyBackedSoftReadLoopExitRedialsFreshEndpoint(t *testing.T)
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for simulated soft read exit")
 	}
+	waitForCloseSignal(t, conn1.closeCh, "proxy-backed soft read exit must retire the endpoint")
 
 	if err := cp.handlePktWithPrefetch(payload, src, dst, routingResult, flowDecision, nil, UdpEndpointKey{}, false); err != nil {
 		t.Fatalf("second handlePkt after soft read exit: %v", err)

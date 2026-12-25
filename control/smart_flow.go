@@ -225,6 +225,19 @@ func (c *smartTCPConn) Read(b []byte) (int, error) {
 	return n, err
 }
 
+// smartClockEpoch pins first-byte and backpressure timestamps to Go's
+// monotonic clock readings. Subtracting two time.Time values that both carry
+// a monotonic reading is immune to wall-clock jumps; zero remains the unset
+// sentinel used by the atomic fields.
+var smartClockEpoch = time.Now()
+
+func smartMonotonicNanos(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	return int64(t.Sub(smartClockEpoch))
+}
+
 // Time spent between Read calls is downstream work, not upstream delay.
 // A long pause means the client's own receive window may be the bottleneck.
 // Only the first response needs the flow mutex; the remaining first-MiB
@@ -237,7 +250,7 @@ func (c *smartTCPConn) download(before, after time.Time, n int) {
 	if s == nil {
 		return
 	}
-	afterNano := after.UnixNano()
+	afterNano := smartMonotonicNanos(after)
 	if c.firstByteNano.Load() == 0 {
 		s.mu.Lock()
 		if s.closed || c.transferDone.Load() {
@@ -253,7 +266,7 @@ func (c *smartTCPConn) download(before, after time.Time, n int) {
 	if s.closedFlow.Load() || c.transferDone.Load() {
 		return
 	}
-	beforeNano := before.UnixNano()
+	beforeNano := smartMonotonicNanos(before)
 	if last := c.lastReadNano.Load(); last != 0 && beforeNano-last > int64(250*time.Millisecond) {
 		if c.transferDone.CompareAndSwap(false, true) {
 			s.ticket.Missing("mib_backpressure")

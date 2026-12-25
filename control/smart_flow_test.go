@@ -225,6 +225,20 @@ func TestSmartSharedUDPEndpointSkipsAmbiguousResponse(t *testing.T) {
 	}
 }
 
+func TestSmartMonotonicClockDifference(t *testing.T) {
+	base := time.Now()
+	if got := smartMonotonicNanos(base.Add(time.Second)) - smartMonotonicNanos(base); got != int64(time.Second) {
+		t.Fatalf("monotonic difference = %v", time.Duration(got))
+	}
+	if smartMonotonicNanos(time.Time{}) != 0 {
+		t.Fatal("zero sentinel was not preserved")
+	}
+	w := time.Unix(1800000000, 0)
+	if got := smartMonotonicNanos(w) - smartMonotonicNanos(w.Add(500*time.Millisecond)); got != -int64(500*time.Millisecond) {
+		t.Fatalf("wall fallback difference = %v", time.Duration(got))
+	}
+}
+
 func TestSmartFirstMiBTiming(t *testing.T) {
 	f, s := testSmartFlow()
 	now := time.Now()
