@@ -170,7 +170,8 @@ def run(root, router):
     backend_rows = list(rows(root/"backend.jsonl"))
     checks = (
         ("proxy TCP", [r for r in node_rows if r.get("kind") == "node_request"], expected),
-        ("proxy UDP", [r for r in node_rows if r.get("kind") == "node_udp"], expected_udp),
+        ("proxy UDP", [r for r in node_rows
+                       if r.get("kind") == "node_udp" and r.get("port") == 9000], expected_udp),
         ("backend TCP", [r for r in backend_rows if r.get("kind") == "backend_tcp"], expected),
         ("backend UDP", [r for r in backend_rows if r.get("kind") == "backend_udp"], expected_udp),
     )

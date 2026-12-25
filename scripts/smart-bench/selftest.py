@@ -117,6 +117,11 @@ def test_report_tool():
         base = Path(tmp)
         good = _case_fixture(base/"good")
         assert _accepts(good)
+        health = _case_fixture(base/"health-probe-ok", nodes=[
+            {"time": 1.4, "kind": "node_tcp"},
+            {"time": 1.4, "kind": "node_request", "request_id": "A", "node": 0},
+            {"time": 1.6, "kind": "node_udp", "port": 53, "request_id": "health", "node": 0}])
+        assert _accepts(health)
         truncated = _case_fixture(
             base/"truncated-ok", client=client(successes=1, samples=[], samples_truncated=True),
             stream=["A"])
@@ -313,7 +318,7 @@ def test_outage_contract():
             logged = (rid.encode() + b"x"*992)[:64].hex()
             node = 0 if host.endswith(".2") or host.endswith("::2") else 1
             with (root/"nodes.jsonl").open("a") as out:
-                out.write(json.dumps({"time": 1, "kind": "node_udp", "node": node, "request_id": logged})+"\n")
+                out.write(json.dumps({"time": 1, "kind": "node_udp", "node": node, "port": 9000, "request_id": logged})+"\n")
             with (root/"backend.jsonl").open("a") as out:
                 out.write(json.dumps({"time": 1, "kind": "backend_udp", "request_id": logged})+"\n")
             return logged

@@ -254,6 +254,9 @@ def case(directory):
 
     proxy_ids = []
     for row in node_rows:
+        if row.get("kind") == "node_udp" and row.get("port") == 53:
+            # UDP DNS health-check probes are not application requests.
+            continue
         rid = row.get("request_id")
         if rid is None:
             if row.get("kind") in ("node_request", "node_udp"):
@@ -510,12 +513,14 @@ def summary(directory):
             medians[key][metric] = {"median": statistics.median(values), "min": min(values),
                                     "max": max(values)} if values else None
     comparisons = {}
+    manifest_variants = set((manifest or {}).get("parameters", {}).get("variants", []))
     for key, values in medians.items():
         if not key.startswith("candidate-"):
             continue
         baseline = re.sub(r"^candidate-(old|smart)-", "baseline-", key)
         if baseline not in medians:
-            failures.append(f"missing baseline pair for {key}")
+            if "baseline" in manifest_variants:
+                failures.append(f"missing baseline pair for {key}")
             continue
         comparisons[key] = {}
         for metric in metrics:
