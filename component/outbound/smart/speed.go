@@ -29,24 +29,31 @@ type speedState struct {
 	settled                            bool
 }
 
+const speedHistoryLimit = 64
+
 func (h *speedHistory) expire(now time.Time) {
 	for len(h.Minima) > 0 && now.Sub(h.Minima[0].At) >= 24*time.Hour {
 		h.Minima = h.Minima[1:]
 	}
 }
-func (h *speedHistory) add(now time.Time, d time.Duration) {
+
+// add returns true when the monotone queue reaches capacity and the whole
+// baseline is discarded for an explicit cold restart. A candidate dropped at
+// capacity could still become the minimum after older points expire, so no
+// inexact baseline may survive.
+func (h *speedHistory) add(now time.Time, d time.Duration) (cold bool) {
 	h.expire(now)
 	for len(h.Minima) > 0 && h.Minima[len(h.Minima)-1].Elapsed >= d {
 		h.Minima = h.Minima[:len(h.Minima)-1]
 	}
-	// Bound the monotone queue without discarding the fastest baseline. The
-	// slowest old candidate is the least likely future minimum, so replace it
-	// with the new sample instead of forgetting the site's whole history.
-	if len(h.Minima) >= 64 {
-		h.Minima = h.Minima[:len(h.Minima)-1]
+	if len(h.Minima) >= speedHistoryLimit {
+		h.Minima = nil
+		h.Recent = [3]time.Time{}
+		return true
 	}
 	h.Minima = append(h.Minima, speedPoint{now, d})
 	h.Recent = [3]time.Time{h.Recent[1], h.Recent[2], now}
+	return false
 }
 func (s *speedState) stop(now time.Time, cooldown time.Duration) {
 	s.stopUntil(now, now.Add(cooldown))
@@ -218,7 +225,15 @@ func (t *Ticket) Transfer(d time.Duration) {
 	}
 	s.bucket = t.bucket
 	s.expire(now)
-	defer s.add(now, d)
+	hadHistory := len(s.Minima) > 0
+	recent0 := s.Recent[0]
+	if s.add(now, d) {
+		cooldown := s.cooldown
+		s.stop(now, 0)
+		s.cooldown = cooldown
+		e.stats["speed_history_resets"]++
+		return
+	}
 	if now.Before(s.cooldown) || now.Before(s.preferUntil) {
 		return
 	}
@@ -271,7 +286,7 @@ func (t *Ticket) Transfer(d time.Duration) {
 		s.source = t.node
 		s.siteSeq = t.seq
 	}
-	if len(s.Minima) == 0 || now.Sub(s.Recent[0]) >= 24*time.Hour {
+	if !hadHistory || now.Sub(recent0) >= 24*time.Hour {
 		s.slow = [3]speedPoint{}
 		return
 	}

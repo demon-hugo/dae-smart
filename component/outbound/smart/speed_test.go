@@ -66,18 +66,28 @@ func TestSpeedAttribution(t *testing.T) {
 		measure(t, e, host, 0, d, wantAfter)
 	}
 }
-func TestSpeedHistoryOverflowKeepsFastestBaseline(t *testing.T) {
+func TestSpeedHistoryOverflowColdRestartsBaseline(t *testing.T) {
 	start := time.Unix(1800000000, 0)
 	var h speedHistory
-	h.add(start, 100*time.Millisecond)
-	for i := 1; i <= 100; i++ {
-		h.add(start.Add(time.Duration(i)*time.Second), time.Duration(100+i)*time.Millisecond)
+	for i := 0; i < speedHistoryLimit; i++ {
+		if h.add(start.Add(time.Duration(i)*time.Second), time.Duration(i+100)*time.Millisecond) {
+			t.Fatalf("overflowed within capacity at %d", i)
+		}
 	}
-	if len(h.Minima) != 64 || h.Minima[0].Elapsed != 100*time.Millisecond {
-		t.Fatalf("baseline lost on overflow: len=%d first=%v", len(h.Minima), h.Minima[0].Elapsed)
+	if len(h.Minima) != speedHistoryLimit || h.Minima[0].Elapsed != 100*time.Millisecond {
+		t.Fatalf("capacity baseline: len=%d first=%v", len(h.Minima), h.Minima[0].Elapsed)
 	}
-	if h.Recent[2] != start.Add(100*time.Second) {
-		t.Fatalf("recent sample not updated: %v", h.Recent)
+	if !h.add(start.Add(64*time.Second), 164*time.Millisecond) {
+		t.Fatal("expected cold restart at capacity overflow")
+	}
+	if len(h.Minima) != 0 || h.Recent != [3]time.Time{} {
+		t.Fatalf("overflow kept partial baseline: len=%d recent=%v", len(h.Minima), h.Recent)
+	}
+	if h.add(start.Add(65*time.Second), 165*time.Millisecond) {
+		t.Fatal("unexpected overflow during re-warm")
+	}
+	if len(h.Minima) != 1 || h.Minima[0].Elapsed != 165*time.Millisecond || h.Recent[2] != start.Add(65*time.Second) {
+		t.Fatalf("re-warm baseline: %+v recent=%v", h.Minima, h.Recent)
 	}
 }
 

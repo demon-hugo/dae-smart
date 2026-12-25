@@ -270,7 +270,7 @@ func (e *Engine) Open(dir, group string) error {
 		return fail(errors.New("excessive speed histories"))
 	}
 	for id, h := range snap.Speeds {
-		if !digestID(id) || len(h.Minima) > 64 {
+		if !digestID(id) || len(h.Minima) > speedHistoryLimit {
 			return fail(errors.New("invalid speed history"))
 		}
 		for _, v := range h.Minima {
