@@ -225,9 +225,7 @@ func slowLatencyIndex(ms float64) int {
 }
 
 type slowVotes struct {
-	base    [2]int
 	classes [2]categoryVotes
-	applied [2]bool
 	lastAt  time.Time
 }
 
@@ -342,9 +340,24 @@ func (s *site) refreshSlowStreak(b int) {
 	}
 }
 
+func (s *site) expireSlowStreak(b int, now time.Time) bool {
+	changed := false
+	for class := range s.slowStreak[b] {
+		if s.slowStreak[b][class] > 0 && (s.slowClassAt[b][class].IsZero() || now.Sub(s.slowClassAt[b][class]) > siteSlowWindow) {
+			s.slowStreak[b][class] = 0
+			s.slowClassAt[b][class] = time.Time{}
+			changed = true
+		}
+	}
+	return changed
+}
+
 func (s *site) rollSlowWindow(b int, now time.Time) {
 	window := now.Unix() / 10
 	if s.SlowWindow[b] == window {
+		if s.expireSlowStreak(b, now) {
+			s.refreshSlowStreak(b)
+		}
 		return
 	}
 	if s.SlowWindow[b] != 0 {
@@ -358,10 +371,12 @@ func (s *site) rollSlowWindow(b int, now time.Time) {
 					continue
 				}
 				if slowNow[class] {
-					if !v.applied[class] {
-						s.slowStreak[b][class] = v.base[class] + 1
-						s.slowClassAt[b][class] = v.lastAt
+					if s.slowStreak[b][class] > 0 &&
+						(s.slowClassAt[b][class].IsZero() || v.lastAt.Sub(s.slowClassAt[b][class]) > siteSlowWindow) {
+						s.slowStreak[b][class] = 0
 					}
+					s.slowStreak[b][class]++
+					s.slowClassAt[b][class] = v.lastAt
 				} else {
 					s.slowStreak[b][class] = 0
 					s.slowClassAt[b][class] = time.Time{}
@@ -369,14 +384,9 @@ func (s *site) rollSlowWindow(b int, now time.Time) {
 			}
 		}
 	}
-	for class := range s.slowStreak[b] {
-		if s.slowStreak[b][class] > 0 && (s.slowClassAt[b][class].IsZero() || now.Sub(s.slowClassAt[b][class]) > siteSlowWindow) {
-			s.slowStreak[b][class] = 0
-			s.slowClassAt[b][class] = time.Time{}
-		}
-	}
+	s.expireSlowStreak(b, now)
 	s.refreshSlowStreak(b)
-	s.votes[b] = slowVotes{base: s.slowStreak[b]}
+	s.votes[b] = slowVotes{}
 	s.SlowWindow[b] = window
 }
 
@@ -394,27 +404,6 @@ func (s *site) observeSlow(b int, now time.Time, slow bool, media bool, latencyM
 	}
 	v.classes[class].addLatency(latencyMs)
 	v.lastAt = now
-	pageSlow, mediaSlow := v.slowClasses(false)
-	slowNow := [2]bool{pageSlow, mediaSlow}
-	for c := range v.classes {
-		classVotes := &v.classes[c]
-		if classVotes.slow+classVotes.fast == 0 {
-			continue
-		}
-		if slowNow[c] {
-			if !v.applied[c] {
-				s.slowStreak[b][c] = v.base[c] + 1
-				v.applied[c] = true
-			}
-			s.slowClassAt[b][c] = now
-		} else if v.applied[c] || classVotes.fast > 0 {
-			s.slowStreak[b][c] = 0
-			s.slowClassAt[b][c] = time.Time{}
-			v.applied[c] = false
-			v.base[c] = 0
-		}
-	}
-	s.refreshSlowStreak(b)
 }
 
 // isMediaDomain separates YouTube's page/video metadata from its video CDN

@@ -87,7 +87,7 @@ func TestMixedServiceWindowMajority(t *testing.T) {
 					}
 					want := 0
 					if slowCount >= 5 {
-						want = w
+						want = w - 1
 					}
 					if got := e.sites[replies[0].site].Slow[1]; got != want {
 						t.Fatalf("window %d: slow streak %d, want %d", w, got, want)
@@ -97,6 +97,7 @@ func TestMixedServiceWindowMajority(t *testing.T) {
 				if slowCount >= 5 {
 					want = 1
 				}
+				*n = n.Add(10 * time.Second)
 				if idx, _ := e.Pick("www.youtube.com", 1, candidates()); idx != want {
 					t.Fatalf("selected %d want %d", idx, want)
 				}
@@ -137,10 +138,11 @@ func TestMixedServiceWindowPageTrafficDoesNotHideSlowMedia(t *testing.T) {
 			for i, x := range replies {
 				x.Response(items[i].delay)
 			}
-			if s := e.sites[siteID]; s.Slow[1] != w {
-				t.Fatalf("window %d: slow streak %d, want %d", w, s.Slow[1], w)
+			if s := e.sites[siteID]; s.Slow[1] != w-1 {
+				t.Fatalf("window %d: slow streak %d, want %d", w, s.Slow[1], w-1)
 			}
 		}
+		*n = n.Add(10 * time.Second)
 		if idx, _ := e.Pick("www.youtube.com", 1, candidates()); idx != 1 {
 			t.Fatalf("slow media did not trigger shared-exit switch: %d", idx)
 		}

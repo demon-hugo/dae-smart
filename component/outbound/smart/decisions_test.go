@@ -106,6 +106,7 @@ func TestSparseSlowWindowsAccumulate(t *testing.T) {
 		}
 		reply.Response(5 * time.Second)
 	}
+	*n = n.Add(10 * time.Second)
 	if idx, _ := e.Pick("example.com", 0, cs); idx != 1 {
 		t.Fatalf("sparse slow samples did not switch: %d", idx)
 	}
@@ -125,6 +126,7 @@ func TestFasterMemberDecisionEvent(t *testing.T) {
 		}
 		tt.Response(5 * time.Second)
 	}
+	*n = n.Add(10 * time.Second)
 	idx, _ := e.Pick("example.com", 0, cs)
 	if idx != 1 {
 		t.Fatalf("soft switch index = %d", idx)

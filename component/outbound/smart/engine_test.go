@@ -98,6 +98,7 @@ func TestSingleSlowAndSustainedSwitch(t *testing.T) {
 		}
 		tt.Response(5 * time.Second)
 	}
+	*n = n.Add(10 * time.Second)
 	idx, _ := e.Pick("example.com", 0, cs)
 	if idx == slowID {
 		t.Fatal("did not switch sustained degradation", e.Stats())

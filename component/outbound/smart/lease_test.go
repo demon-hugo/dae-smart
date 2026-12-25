@@ -77,6 +77,7 @@ func TestLeaseReuseRechecksSlowWindows(t *testing.T) {
 		_, tk := e.PickWithScope(host, 0, cs, scope)
 		tk.Response(1500 * time.Millisecond)
 	}
+	*now = now.Add(10 * time.Second)
 	if _, tk := e.Reuse(host, 0, scope, admit); tk != nil {
 		t.Fatal("persistent degradation must trigger ranking")
 	}
