@@ -16,6 +16,19 @@ import uuid
 TARGETS = {"198.18.0.2", "fd00:201::2"}
 BACKEND_PORTS = {53, 8080, 9000}
 counts = {"tcp": 0, "udp": 0, "bytes": 0}
+HIST_SUBDIVISIONS = 32
+HIST_METRICS = ("connect_ms", "post_connect_ms", "transfer_ms", "response_ms", "total_ms")
+
+
+def histogram_bucket(ms):
+    if ms is None:
+        return None
+    us = int(max(0.0, float(ms))*1000.0)
+    if us <= 0:
+        return 0
+    exponent = us.bit_length()-1
+    sub = ((us-(1 << exponent))*HIST_SUBDIVISIONS) >> exponent
+    return exponent*HIST_SUBDIVISIONS+sub+1
 
 
 def event(kind, **fields):
@@ -184,7 +197,8 @@ async def http(reader, writer, fault=None):
         event("backend_tcp", request_id=rid, size=size)
         if parts[1] == b"/outage":
             await asyncio.sleep(5)
-        writer.write(f"HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n".encode())
+        response_id = f"X-Request-Id: {rid}\r\n" if rid is not None else ""
+        writer.write(f"HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n{response_id}Connection: close\r\n\r\n".encode())
         if not line.startswith(b"HEAD"):
             for index in range((size+65535)//65536):
                 chunk = min(size, 65536)
@@ -260,7 +274,8 @@ def request(host, workload, timeout, source_port=None, wait_eof=False, sites=1):
                 raise ValueError("UDP payload mismatch")
             now = time.perf_counter()
             return {"connect_ms": None, "response_ms": (now-started)*1000,
-                    "total_ms": (now-started)*1000, "bytes": len(first)}
+                    "total_ms": (now-started)*1000, "bytes": len(first),
+                    "request_id": payload[:64].hex()}
         if source_port is not None:
             conn.bind(("::" if family == socket.AF_INET6 else "0.0.0.0", source_port))
         try:
@@ -291,11 +306,20 @@ def request(host, workload, timeout, source_port=None, wait_eof=False, sites=1):
         header = response.split(b"\r\n\r\n", 1)[0]
         length = int(next(row.split(b":", 1)[1] for row in header.split(b"\r\n")
                           if row.lower().startswith(b"content-length:")))
+        returned_id = next((row.split(b":", 1)[1].strip().decode() for row in header.split(b"\r\n")
+                            if row.lower().startswith(b"x-request-id:")), None)
+        if returned_id != rid:
+            raise ValueError("HTTP response request ID mismatch")
         body_bytes = total-len(header)-4
+        initial = response[len(header)+4:]
+        if initial.count(120) != len(initial):
+            raise ValueError("HTTP response content mismatch")
         while body_bytes < length:
             chunk = conn.recv(min(length-body_bytes, 65536))
             if not chunk:
                 break
+            if chunk.count(120) != len(chunk):
+                raise ValueError("HTTP response content mismatch")
             body_bytes += len(chunk)
         expected = {"small": 256, "large": 2 << 20, "stream": 32 << 20}[workload]
         if not header.startswith(b"HTTP/1.1 200") or body_bytes != length or length != expected:
@@ -303,7 +327,8 @@ def request(host, workload, timeout, source_port=None, wait_eof=False, sites=1):
         if wait_eof and conn.recv(1):
             raise ValueError("unexpected bytes after HTTP response")
         return {"connect_ms": (connected-started)*1000, "response_ms": (first_at-started)*1000,
-                "total_ms": (time.perf_counter()-started)*1000, "bytes": body_bytes}
+                "total_ms": (time.perf_counter()-started)*1000, "bytes": body_bytes,
+                "request_id": rid}
 
 
 def port_pairs(host, after_expiry=False):
@@ -343,11 +368,17 @@ def load(args):
     lock = threading.Lock()
     successes = errors = total_bytes = 0
     samples = []
+    error_examples = []
     ports = iter(range(*args.port_range)) if args.port_range else None
+    id_stream = open(args.id_stream, "w", encoding="utf-8") if args.id_stream else None
+    wall_started = time.time()
+    started = time.monotonic()
 
     def worker():
         nonlocal successes, errors, total_bytes
         local_samples = []
+        local_hist = {name: {} for name in HIST_METRICS}
+        local_seconds = {}
         while time.monotonic() < deadline:
             if args.workload not in ("large", "stream") and args.interval:
                 time.sleep(args.interval)
@@ -358,9 +389,23 @@ def load(args):
                 raise RuntimeError("source port range exhausted, shorten the test")
             try:
                 result = request(args.host, args.workload, args.timeout, port, sites=args.sites)
+                now_mono = time.monotonic()
+                metrics = {"response_ms": result["response_ms"], "total_ms": result["total_ms"]}
+                if result["connect_ms"] is not None:
+                    metrics.update(connect_ms=result["connect_ms"],
+                                   post_connect_ms=result["response_ms"]-result["connect_ms"],
+                                   transfer_ms=result["total_ms"]-result["response_ms"])
+                for name, value in metrics.items():
+                    bucket = histogram_bucket(value)
+                    if bucket is not None:
+                        local_hist[name][bucket] = local_hist[name].get(bucket, 0)+1
+                second = int(now_mono-started)
+                local_seconds[second] = local_seconds.get(second, 0)+1
                 with lock:
                     successes += 1
                     total_bytes += result["bytes"]
+                    if id_stream is not None:
+                        id_stream.write(result["request_id"]+"\n")
                     # Bounded reservoir by deterministic stride. Retain raw rows
                     # only for the first 100k requests to cap client memory.
                     if len(samples) < 100000:
@@ -370,16 +415,41 @@ def load(args):
                     errors += 1
                     if errors <= 8:
                         event("client_error", error=str(exc))
-        return local_samples
-    wall_started = time.time()
-    started = time.monotonic()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as pool:
-        list(pool.map(lambda _: worker(), range(args.concurrency)))
+                        error_examples.append(str(exc))
+        return local_samples, local_hist, local_seconds
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as pool:
+            worker_results = list(pool.map(lambda _: worker(), range(args.concurrency)))
+    finally:
+        if id_stream is not None:
+            id_stream.close()
     duration = time.monotonic()-started
+    merged_hist = {name: {} for name in HIST_METRICS}
+    second_counts = {}
+    for _, local_hist, local_seconds in worker_results:
+        for name, buckets in local_hist.items():
+            target = merged_hist[name]
+            for bucket, count in buckets.items():
+                target[bucket] = target.get(bucket, 0)+count
+        for second, count in local_seconds.items():
+            second_counts[second] = second_counts.get(second, 0)+count
+    histograms = {"subdivisions": HIST_SUBDIVISIONS,
+                  "metrics": {name: sorted(buckets.items()) for name, buckets in merged_hist.items()}}
+    histogram_counts = {name: sum(buckets.values()) for name, buckets in merged_hist.items()}
+    required = ("response_ms", "total_ms") if args.workload == "udp" else HIST_METRICS
+    if any(histogram_counts[name] != successes for name in required):
+        raise RuntimeError(f"histogram count mismatch: {histogram_counts} successes={successes}")
+    last_second = max(second_counts, default=0)
+    second_successes = [second_counts.get(second, 0)
+                        for second in range(max(int(duration)+1, last_second+1))]
+    if sum(second_successes) != successes:
+        raise RuntimeError(f"per-second count mismatch: {sum(second_successes)} != {successes}")
     event("client_result", started_at=wall_started, finished_at=time.time(), successes=successes, errors=errors, bytes=total_bytes,
           seconds=duration, mib_s=total_bytes/duration/(1024*1024), samples=samples,
           workload=args.workload, concurrency=args.concurrency, host=args.host,
-          samples_truncated=successes > len(samples))
+          samples_truncated=successes > len(samples), histograms=histograms,
+          histogram_counts=histogram_counts, second_successes=second_successes,
+          error_examples=error_examples)
 
 
 def main():
@@ -396,7 +466,15 @@ def main():
     parser.add_argument("--speed-check", choices=["degraded", "limited"])
     parser.add_argument("--port-range", type=int, nargs=2, metavar=("FIRST", "STOP"))
     parser.add_argument("--timeout", type=float, default=3)
+    parser.add_argument("--extra-targets", default="")
+    parser.add_argument("--id-stream", default="")
     args = parser.parse_args()
+    for host in filter(None, args.extra_targets.split(",")):
+        try:
+            ipaddress.ip_address(host)
+        except ValueError as exc:
+            parser.error(f"invalid extra target: {host}")
+        TARGETS.add(host)
     if not 1 <= args.sites <= 45000 or (args.sites > 1 and
             (args.role != "client" or not args.port_range or args.workload == "udp")):
         parser.error("--sites requires 1..45000, and TCP client with --port-range for multiple sites")

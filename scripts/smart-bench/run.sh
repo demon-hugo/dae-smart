@@ -31,7 +31,7 @@ while (($#)); do
  --outage) OUTAGE=1; shift ;;
  --routing) ROUTING=1; shift ;;
  --fault) FAULT=1; shift ;;
- --full) FULL=1; SECONDS_PER_RUN=120; WARMUP=30; ROUNDS=5; shift ;;
+ --full) FULL=1; SECONDS_PER_RUN=120; WARMUP=30; ROUNDS=12; shift ;;
  --seconds) SECONDS_PER_RUN=$2; shift 2 ;;
  --warmup) WARMUP=$2; shift 2 ;;
  --rounds) ROUNDS=$2; shift 2 ;;
@@ -215,6 +215,12 @@ fi
 direct_rule=
 if [[ $SPEED = degraded ]]; then proxies+=(--speed-check degraded); fi
 if [[ $SPEED = limited ]]; then backend+=(--speed-check limited); fi
+if ((OUTAGE)); then
+ ip -n "$S" addr add 198.18.0.4/24 dev server
+ ip -n "$S" -6 addr add fd00:201::4/64 dev server nodad
+ proxies+=(--extra-targets 198.18.0.4,fd00:201::4)
+ backend+=(--extra-targets 198.18.0.4,fd00:201::4)
+fi
 if ((ROUTING)); then
  ip -n "$S" addr add 198.18.0.3/24 dev server
  ip -n "$S" -6 addr add fd00:201::3/64 dev server nodad
@@ -260,17 +266,49 @@ if ((TRACE_TCP)) && [[ " ${WORKLOADS[*]} " == *" udp "* ]]; then
  echo "--trace-tcp requires a TCP workload" >&2
  exit 2
 fi
-for nodes in "${NODE_COUNTS[@]}"; do
- for concurrency in "${CONCURRENCIES[@]}"; do
-  for family in "${FAMILIES[@]}"; do
-   for workload in "${WORKLOADS[@]}"; do
-    for ((round=1;round<=ROUNDS;round++)); do
-     variants=(baseline candidate-old candidate-smart)
-     if ((round%2==0)); then variants=(candidate-smart candidate-old baseline); fi
-     if [[ -n $VARIANT ]]; then variants=("$VARIANT"); fi
-     if ((FAULT)); then variants=(candidate-smart); fi
-     for variant in "${variants[@]}"; do
-      run="$OUT/$variant-n$nodes-c$concurrency-v$family-$workload-r$round"
+MANIFEST_JSON="$OUT/manifest.json"
+MANIFEST_TSV="$OUT/manifest.tsv"
+python3 - "$MANIFEST_JSON" "$MANIFEST_TSV" "$ROUNDS" "$VARIANT" "$FAULT" "$WARMUP" "$SECONDS_PER_RUN" \
+ "${NODE_COUNTS[*]}" "${CONCURRENCIES[*]}" "${FAMILIES[*]}" "${WORKLOADS[*]}" <<'PY'
+import itertools, json, sys
+from pathlib import Path
+out_json, out_tsv, rounds, variant_override, fault, warmup, seconds, *arrays = sys.argv[1:]
+nodes = [int(x) for x in arrays[0].split()]
+concurrencies = [int(x) for x in arrays[1].split()]
+families = [int(x) for x in arrays[2].split()]
+workloads = arrays[3].split()
+rounds = int(rounds)
+variants = ["baseline", "candidate-old", "candidate-smart"]
+if variant_override:
+    variants = [variant_override]
+if fault == "1":
+    variants = ["candidate-smart"]
+orders = [list(p) for p in itertools.permutations(variants)] if len(variants) == 3 else [list(variants)]
+round_orders = [orders[(r-1) % len(orders)] for r in range(1, rounds+1)]
+cases = []
+for n in nodes:
+    for c in concurrencies:
+        for family in families:
+            for workload in workloads:
+                for r in range(1, rounds+1):
+                    for pos, variant in enumerate(round_orders[r-1]):
+                        case = f"{variant}-n{n}-c{c}-v{family}-{workload}-r{r}"
+                        cases.append(dict(case=case, run_id=case, nodes=n, concurrency=c,
+                                          family=family, workload=workload, round=r,
+                                          variant=variant, position=pos,
+                                          order=round_orders[r-1]))
+manifest = dict(schema=1, parameters=dict(
+    nodes=nodes, concurrencies=concurrencies, families=families, workloads=workloads,
+    rounds=rounds, variants=variants, warmup=float(warmup), seconds=float(seconds)),
+    orders=round_orders, cases=cases)
+Path(out_json).write_text(json.dumps(manifest, indent=2))
+with Path(out_tsv).open("w") as stream:
+    for case in cases:
+        stream.write("\t".join(str(case[key]) for key in (
+            "case", "nodes", "concurrency", "family", "workload", "round", "variant"))+"\n")
+PY
+while IFS=$'\t' read -r run_id nodes concurrency family workload round variant <&3; do
+      run="$OUT/$run_id"
       mkdir -p "$run/state"
       binary=$CANDIDATE policy=min_moving_avg
       if [[ $variant == baseline ]]; then binary=$BASELINE; fi
@@ -340,7 +378,7 @@ EOF
        wait "$DAEMON" || true
        DAEMON=
        python3 "$SCRIPT_DIR/report.py" learning "$run" small
-       python3 -c 'import json,sys; sys.exit(json.load(open(sys.argv[1]))["real_samples"] != 4)' "$run/learning.json"
+       python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); want=[2,2,1,1]; sys.exit(s["real_samples"] != sum(want) or s.get("real_samples_by_bucket") != want)' "$run/learning.json"
        exit 0
       fi
       host=198.18.0.2
@@ -396,7 +434,7 @@ EOF
       record_listeners before
       python3 "$SCRIPT_DIR/report.py" sample "$DAEMON" "$run/process.json" "$CGROUP" &
       sampler=$!
-      ip netns exec "$C" python3 "$SCRIPT_DIR/synthetic.py" client --seconds "$SECONDS_PER_RUN" --concurrency "$concurrency" --host "$host" --workload "$workload" "${MEASURE_PORTS[@]}" >"$run/client.jsonl"
+      ip netns exec "$C" python3 "$SCRIPT_DIR/synthetic.py" client --seconds "$SECONDS_PER_RUN" --concurrency "$concurrency" --host "$host" --workload "$workload" --id-stream "$run/client-ids.txt" "${MEASURE_PORTS[@]}" >"$run/client.jsonl"
       stop_trace
       kill -TERM "$sampler"
       wait "$sampler" || true
@@ -415,10 +453,5 @@ EOF
       if [[ $variant = candidate-smart ]]; then
         python3 "$SCRIPT_DIR/report.py" learning "$run" "$workload"
       fi
-     done
-    done
-   done
-  done
- done
-done
+done 3<"$MANIFEST_TSV"
 python3 "$SCRIPT_DIR/report.py" summary "$OUT"
