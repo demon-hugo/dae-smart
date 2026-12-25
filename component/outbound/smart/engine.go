@@ -1512,7 +1512,7 @@ type Ticket struct {
 	bucket, silentPrevFails                          int
 	generation                                       uint64
 	hasBackup, media, ipOnly, measured, pinned, done bool
-	silent, cancelled, recordApplied                 bool
+	silent, cancelled, responded, recordApplied      bool
 }
 
 // HasBackup is an immutable hint used only to reserve time for failover.
@@ -1588,10 +1588,10 @@ func (t *Ticket) Response(d time.Duration) {
 	}
 	if t.generation != e.generation {
 		t.done = true
-		t.cancelled = true
 		return
 	}
 	t.done = true
+	t.responded = true
 	t.cancelled = true
 	now := e.now()
 	var revoked *event

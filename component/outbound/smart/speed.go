@@ -169,7 +169,10 @@ func (t *Ticket) Transfer(d time.Duration) {
 	e := t.engine
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if t.measured || !t.cancelled || e.frozen[t.bucket] {
+	if t.generation != e.generation {
+		return
+	}
+	if t.measured || !t.responded || e.frozen[t.bucket] {
 		return
 	}
 	t.measured = true

@@ -99,13 +99,16 @@ func (e *Engine) ResetDecisionEvents() {
 	e.events = failureHistory{}
 	e.successes = [4]successWindow{}
 	e.recovery = [4]recovery{}
-	// In-flight validation/preferences belong to the retired generation.
-	// Keep the learned latency history, but do not let the new generation
-	// inherit an unconfirmed trial decision.
+	// In-flight validation/preferences and unfinished slow sample sequences
+	// belong to the retired generation. Keep the learned latency history, but
+	// do not let the new generation inherit an unconfirmed decision.
 	for _, s := range e.speeds {
 		if !s.verifyUntil.IsZero() || !s.preferUntil.IsZero() {
 			s.stop(now, 0)
 		}
+		s.slow = [3]speedPoint{}
+		s.source = ""
+		s.siteSeq = 0
 	}
 }
 
