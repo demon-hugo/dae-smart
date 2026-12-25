@@ -260,22 +260,31 @@ async def serve(args):
     await asyncio.Event().wait()
 
 
-def request(host, workload, timeout, source_port=None, wait_eof=False, sites=1):
+def udp_request(conn, host, rid):
     started = time.perf_counter()
+    payload = rid.encode() + b"x"*992
+    conn.sendto(payload, (host, 9000))
+    reply = conn.recv(2048)
+    if reply != payload:
+        raise ValueError("UDP payload mismatch")
+    now = time.perf_counter()
+    return {"connect_ms": None, "response_ms": (now-started)*1000,
+            "total_ms": (now-started)*1000, "bytes": len(reply),
+            "request_id": payload[:64].hex()}
+
+
+def request(host, workload, timeout, source_port=None, wait_eof=False, sites=1, udp_conn=None):
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
     rid = uuid.uuid4().hex
-    with socket.socket(family, socket.SOCK_DGRAM if workload == "udp" else socket.SOCK_STREAM) as conn:
+    if workload == "udp":
+        if udp_conn is not None:
+            return udp_request(udp_conn, host, rid)
+        with socket.socket(family, socket.SOCK_DGRAM) as conn:
+            conn.settimeout(timeout)
+            return udp_request(conn, host, rid)
+    started = time.perf_counter()
+    with socket.socket(family, socket.SOCK_STREAM) as conn:
         conn.settimeout(timeout)
-        if workload == "udp":
-            payload = rid.encode() + b"x"*992
-            conn.sendto(payload, (host, 9000))
-            first = conn.recv(2048)
-            if first != payload:
-                raise ValueError("UDP payload mismatch")
-            now = time.perf_counter()
-            return {"connect_ms": None, "response_ms": (now-started)*1000,
-                    "total_ms": (now-started)*1000, "bytes": len(first),
-                    "request_id": payload[:64].hex()}
         if source_port is not None:
             conn.bind(("::" if family == socket.AF_INET6 else "0.0.0.0", source_port))
         try:
@@ -379,43 +388,53 @@ def load(args):
         local_samples = []
         local_hist = {name: {} for name in HIST_METRICS}
         local_seconds = {}
-        while time.monotonic() < deadline:
-            if args.workload not in ("large", "stream") and args.interval:
-                time.sleep(args.interval)
-                if time.monotonic() >= deadline:
-                    break
-            port = next(ports, None) if ports is not None else None
-            if ports is not None and port is None:
-                raise RuntimeError("source port range exhausted, shorten the test")
-            try:
-                result = request(args.host, args.workload, args.timeout, port, sites=args.sites)
-                now_mono = time.monotonic()
-                metrics = {"response_ms": result["response_ms"], "total_ms": result["total_ms"]}
-                if result["connect_ms"] is not None:
-                    metrics.update(connect_ms=result["connect_ms"],
-                                   post_connect_ms=result["response_ms"]-result["connect_ms"],
-                                   transfer_ms=result["total_ms"]-result["response_ms"])
-                for name, value in metrics.items():
-                    bucket = histogram_bucket(value)
-                    if bucket is not None:
-                        local_hist[name][bucket] = local_hist[name].get(bucket, 0)+1
-                second = int(now_mono-started)
-                local_seconds[second] = local_seconds.get(second, 0)+1
-                with lock:
-                    successes += 1
-                    total_bytes += result["bytes"]
-                    if id_stream is not None:
-                        id_stream.write(result["request_id"]+"\n")
-                    # Bounded reservoir by deterministic stride. Retain raw rows
-                    # only for the first 100k requests to cap client memory.
-                    if len(samples) < 100000:
-                        samples.append(result)
-            except Exception as exc:
-                with lock:
-                    errors += 1
-                    if errors <= 8:
-                        event("client_error", error=str(exc))
-                        error_examples.append(str(exc))
+        udp_conn = None
+        if args.reuse_udp and args.workload == "udp":
+            family = socket.AF_INET6 if ":" in args.host else socket.AF_INET
+            udp_conn = socket.socket(family, socket.SOCK_DGRAM)
+            udp_conn.settimeout(args.timeout)
+        try:
+            while time.monotonic() < deadline:
+                if args.workload not in ("large", "stream") and args.interval:
+                    time.sleep(args.interval)
+                    if time.monotonic() >= deadline:
+                        break
+                port = next(ports, None) if ports is not None else None
+                if ports is not None and port is None:
+                    raise RuntimeError("source port range exhausted, shorten the test")
+                try:
+                    result = request(args.host, args.workload, args.timeout, port, sites=args.sites,
+                                     udp_conn=udp_conn)
+                    now_mono = time.monotonic()
+                    metrics = {"response_ms": result["response_ms"], "total_ms": result["total_ms"]}
+                    if result["connect_ms"] is not None:
+                        metrics.update(connect_ms=result["connect_ms"],
+                                       post_connect_ms=result["response_ms"]-result["connect_ms"],
+                                       transfer_ms=result["total_ms"]-result["response_ms"])
+                    for name, value in metrics.items():
+                        bucket = histogram_bucket(value)
+                        if bucket is not None:
+                            local_hist[name][bucket] = local_hist[name].get(bucket, 0)+1
+                    second = int(now_mono-started)
+                    local_seconds[second] = local_seconds.get(second, 0)+1
+                    with lock:
+                        successes += 1
+                        total_bytes += result["bytes"]
+                        if id_stream is not None:
+                            id_stream.write(result["request_id"]+"\n")
+                        # Bounded reservoir by deterministic stride. Retain raw rows
+                        # only for the first 100k requests to cap client memory.
+                        if len(samples) < 100000:
+                            samples.append(result)
+                except Exception as exc:
+                    with lock:
+                        errors += 1
+                        if errors <= 8:
+                            event("client_error", error=str(exc))
+                            error_examples.append(str(exc))
+        finally:
+            if udp_conn is not None:
+                udp_conn.close()
         return local_samples, local_hist, local_seconds
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as pool:
@@ -468,6 +487,7 @@ def main():
     parser.add_argument("--timeout", type=float, default=3)
     parser.add_argument("--extra-targets", default="")
     parser.add_argument("--id-stream", default="")
+    parser.add_argument("--reuse-udp", action="store_true")
     args = parser.parse_args()
     for host in filter(None, args.extra_targets.split(",")):
         try:

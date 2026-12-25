@@ -3,7 +3,7 @@
 set -euo pipefail
 # SOCKS UDP associations retain a control socket until the endpoint expires.
 ulimit -Sn 65536
-BASELINE= CANDIDATE= OUT= FULL=0 FAULT=0 VARIANT= TRACE_MODE=none TRACE_TCP=0 PORT_PAIRS=0 UNIQUE_PORTS=0 WAIT_TW=0 ROUTING=0 OUTAGE=0 SPEED=
+BASELINE= CANDIDATE= OUT= FULL=0 FAULT=0 VARIANT= TRACE_MODE=none TRACE_TCP=0 PORT_PAIRS=0 UNIQUE_PORTS=0 WAIT_TW=0 ROUTING=0 OUTAGE=0 SPEED= REUSE_UDP=0
 NODE_OVERRIDE= CONCURRENCY_OVERRIDE= FAMILY_OVERRIDE= WORKLOAD_OVERRIDE=
 SECONDS_PER_RUN=5 WARMUP=2 ROUNDS=1
 LISTEN_BACKLOG=
@@ -20,6 +20,7 @@ while (($#)); do
  --family) FAMILY_OVERRIDE=$2; shift 2 ;;
  --workloads) WORKLOAD_OVERRIDE=$2; shift 2 ;;
  --unique-ports) UNIQUE_PORTS=1; shift ;;
+ --reuse-udp) REUSE_UDP=1; shift ;;
  --wait-tw) WAIT_TW=1; PORT_PAIRS=1; TRACE_TCP=1; shift ;;
  --port-pairs) PORT_PAIRS=1; TRACE_TCP=1; shift ;;
  --trace-tcp) TRACE_TCP=1; shift ;;
@@ -266,6 +267,11 @@ if ((TRACE_TCP)) && [[ " ${WORKLOADS[*]} " == *" udp "* ]]; then
  echo "--trace-tcp requires a TCP workload" >&2
  exit 2
 fi
+REUSE_UDP_ARGS=()
+if ((REUSE_UDP)); then
+ [[ ${#WORKLOADS[@]} = 1 && ${WORKLOADS[0]} = udp && $FULL = 0 && $OUTAGE = 0 && $ROUTING = 0 && $FAULT = 0 && -z $SPEED && $PORT_PAIRS = 0 && $UNIQUE_PORTS = 0 && $TRACE_TCP = 0 && $TRACE_MODE = none ]] || { echo "--reuse-udp requires a standalone UDP workload" >&2; exit 2; }
+ REUSE_UDP_ARGS=(--reuse-udp)
+fi
 MANIFEST_JSON="$OUT/manifest.json"
 MANIFEST_TSV="$OUT/manifest.tsv"
 python3 - "$MANIFEST_JSON" "$MANIFEST_TSV" "$ROUNDS" "$VARIANT" "$FAULT" "$WARMUP" "$SECONDS_PER_RUN" \
@@ -429,12 +435,12 @@ EOF
        python3 "$SCRIPT_DIR/report.py" handshakes "$run"
        exit 0
       fi
-      ip netns exec "$C" python3 "$SCRIPT_DIR/synthetic.py" client --seconds "$WARMUP" --concurrency "$concurrency" --host "$host" --workload "$workload" "${WARMUP_PORTS[@]}" >"$run/warmup.jsonl"
+      ip netns exec "$C" python3 "$SCRIPT_DIR/synthetic.py" client --seconds "$WARMUP" --concurrency "$concurrency" --host "$host" --workload "$workload" "${REUSE_UDP_ARGS[@]}" "${WARMUP_PORTS[@]}" >"$run/warmup.jsonl"
       if [[ $TRACE_MODE != none ]]; then start_trace; fi
       record_listeners before
       python3 "$SCRIPT_DIR/report.py" sample "$DAEMON" "$run/process.json" "$CGROUP" &
       sampler=$!
-      ip netns exec "$C" python3 "$SCRIPT_DIR/synthetic.py" client --seconds "$SECONDS_PER_RUN" --concurrency "$concurrency" --host "$host" --workload "$workload" --id-stream "$run/client-ids.txt" "${MEASURE_PORTS[@]}" >"$run/client.jsonl"
+      ip netns exec "$C" python3 "$SCRIPT_DIR/synthetic.py" client --seconds "$SECONDS_PER_RUN" --concurrency "$concurrency" --host "$host" --workload "$workload" --id-stream "$run/client-ids.txt" "${REUSE_UDP_ARGS[@]}" "${MEASURE_PORTS[@]}" >"$run/client.jsonl"
       stop_trace
       kill -TERM "$sampler"
       wait "$sampler" || true
