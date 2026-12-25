@@ -1295,7 +1295,7 @@ func (e *Engine) PickWithScopeContext(ctx context.Context, domain string, bucket
 		}
 	}
 	if s != nil && scope != nil && !e.frozen[bucket] && !candidates[chosen].Pinned && ids[chosen] == s.selected(bucket) {
-		s.recent[bucket] = leaseHint{scope: scope, second: now.Unix(), index: candidates[chosen].Index, backup: backup, span: span, best: bestScore}
+		s.recent[bucket] = leaseHint{scope: scope, second: now.Unix(), index: candidates[chosen].Index, backup: backup, span: span, best: bestScore, media: media}
 	}
 	t := &Ticket{hasBackup: backup >= 0, speedKey: speedKey, speedRevision: revision, pinned: candidates[chosen].Pinned, engine: e, node: ids[chosen], site: sid, bucket: bucket, best: bestScore, priority: candidates[chosen].Priority}
 	ticket := e.issue(t, s, domain)

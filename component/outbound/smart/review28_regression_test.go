@@ -259,7 +259,7 @@ func TestReview28ReuseBackupScansPastDeadCachedBackup(t *testing.T) {
 	_, x := e.PickWithScope("www.youtube.com", 1, c, scope)
 	x.Response(time.Millisecond)
 	// Cache hint was created with B as backup. B dies now; C remains alive.
-	_, z := e.Reuse("cdn.googlevideo.com", 1, scope, func(i int) (Candidate, bool) { return c[i], i != 1 })
+	_, z := e.Reuse("www.youtube.com", 1, scope, func(i int) (Candidate, bool) { return c[i], i != 1 })
 	if z == nil {
 		t.Fatal("expected cache hit")
 	}

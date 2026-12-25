@@ -18,6 +18,7 @@ type leaseHint struct {
 	backup int
 	span   int
 	best   float64
+	media  bool
 }
 
 func (r *record) cooling(b int, now time.Time) bool {
@@ -59,7 +60,7 @@ func (e *Engine) Reuse(domain string, b int, scope *LeaseScope, admit func(int) 
 		s.label = label
 	}
 	h := s.recent[b]
-	if h.scope != scope || h.second != now.Unix() {
+	if h.scope != scope || h.second != now.Unix() || h.media != isMediaDomain(domain) {
 		return -1, nil
 	}
 	id := s.selected(b)
