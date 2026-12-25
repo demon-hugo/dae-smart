@@ -80,27 +80,30 @@ def histogram_quantile(pairs, p):
     return None
 
 
-def strict_rows(path, failures, label):
-    rows_out = []
+def strict_row_iter(path, failures, label):
     try:
-        text = Path(path).read_text()
+        stream = Path(path).open()
     except OSError as exc:
         failures.append(f"missing {label} log: {exc}")
-        return rows_out
-    for number, line in enumerate(text.splitlines(), 1):
-        if not line.strip():
-            failures.append(f"empty {label} log line {number}")
-            continue
-        try:
-            row = json.loads(line)
-        except ValueError as exc:
-            failures.append(f"malformed {label} log line {number}: {exc}")
-            continue
-        if not isinstance(row, dict):
-            failures.append(f"non-object {label} log line {number}")
-            continue
-        rows_out.append(row)
-    return rows_out
+        return
+    with stream:
+        for number, line in enumerate(stream, 1):
+            if not line.strip():
+                failures.append(f"empty {label} log line {number}")
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError as exc:
+                failures.append(f"malformed {label} log line {number}: {exc}")
+                continue
+            if not isinstance(row, dict):
+                failures.append(f"non-object {label} log line {number}")
+                continue
+            yield row
+
+
+def strict_rows(path, failures, label):
+    return list(strict_row_iter(path, failures, label))
 
 
 def case(directory):
@@ -209,22 +212,24 @@ def case(directory):
         elif tcp and not isinstance(row.get("connect_ms"), (int, float)):
             failures.append(f"client sample {index} invalid connect timing")
     stream_path = directory/"client-ids.txt"
-    client_ids = []
+    client_counter = Counter()
+    client_id_count = 0
     if stream_path.exists():
         try:
-            id_lines = stream_path.read_text().splitlines()
+            with stream_path.open() as stream:
+                for number, raw in enumerate(stream, 1):
+                    line = raw.rstrip("\n")
+                    if not line or line.strip() != line or any(ch.isspace() for ch in line):
+                        failures.append(f"malformed client ID stream line {number}")
+                        continue
+                    client_counter[line] += 1
+                    client_id_count += 1
         except OSError as exc:
             failures.append(f"unreadable client ID stream: {exc}")
-            id_lines = []
-        for number, line in enumerate(id_lines, 1):
-            if not line or line.strip() != line or any(ch.isspace() for ch in line):
-                failures.append(f"malformed client ID stream line {number}")
-                continue
-            client_ids.append(line)
-        if not client.get("samples_truncated") and len(samples) != len(client_ids):
+        if not client.get("samples_truncated") and len(samples) != client_id_count:
             failures.append("client sample count differs from ID stream")
         sample_ids = [row.get("request_id") for row in samples if isinstance(row, dict)]
-        if stream_path.exists() and Counter(sample_ids) - Counter(client_ids):
+        if Counter(sample_ids) - client_counter:
             failures.append("client sample ID absent from ID stream")
     else:
         if client.get("samples_truncated"):
@@ -232,17 +237,19 @@ def case(directory):
         if len(samples) != client.get("successes"):
             failures.append("client sample count differs from successes")
         sample_ids = [row.get("request_id") for row in samples if isinstance(row, dict)]
-        client_ids = [rid for rid in sample_ids if isinstance(rid, str) and rid]
-        if len(client_ids) != len(samples):
+        for rid in sample_ids:
+            if isinstance(rid, str) and rid:
+                client_counter[rid] += 1
+                client_id_count += 1
+        if client_id_count != len(samples):
             failures.append("client samples missing request_id")
-    client_counter = Counter(client_ids)
-    if len(client_ids) != client.get("successes"):
-        failures.append(f"client ID count {len(client_ids)} != successes {client.get('successes')}")
+    if client_id_count != client.get("successes"):
+        failures.append(f"client ID count {client_id_count} != successes {client.get('successes')}")
     if any(count != 1 for count in client_counter.values()):
         failures.append("duplicate client request IDs")
 
-    node_rows = strict_rows(directory.parent/"nodes.jsonl", failures, "proxy")
-    backend_rows = strict_rows(directory.parent/"backend.jsonl", failures, "backend")
+    site_file = directory.parent/"sites.txt"
+    sites = int(site_file.read_text()) if site_file.exists() else 1
     started_at, finished_at = client.get("started_at"), client.get("finished_at")
     if not isinstance(started_at, (int, float)) or not isinstance(finished_at, (int, float)) or finished_at < started_at:
         failures.append("invalid client time window")
@@ -252,8 +259,13 @@ def case(directory):
         t = row.get("time")
         return isinstance(t, (int, float)) and started_at <= t <= finished_at
 
-    proxy_ids = []
-    for row in node_rows:
+    proxy_counter = Counter()
+    node_requests = 0
+    exits = collections.defaultdict(set)
+    for row in strict_row_iter(directory.parent/"nodes.jsonl", failures, "proxy"):
+        window = in_window(row)
+        if window and row.get("kind") in ("node_tcp", "node_udp"):
+            node_requests += 1
         if row.get("kind") == "node_udp" and row.get("port") == 53:
             # UDP DNS health-check probes are not application requests.
             continue
@@ -268,12 +280,16 @@ def case(directory):
         if not isinstance(row.get("time"), (int, float)):
             failures.append("proxy application row missing time")
             continue
-        if in_window(row):
-            proxy_ids.append(rid)
+        if window:
+            proxy_counter[rid] += 1
+            if sites > 1 and row.get("kind") == "node_request":
+                site, sep, _ = rid.partition("-")
+                if sep and site.isdecimal() and int(site) < sites:
+                    exits[site].add(row.get("node"))
         elif rid in client_counter:
             failures.append("cross-window proxy evidence")
-    backend_ids = []
-    for row in backend_rows:
+    backend_counter = Counter()
+    for row in strict_row_iter(directory.parent/"backend.jsonl", failures, "backend"):
         rid = row.get("request_id")
         if rid is None:
             continue
@@ -284,38 +300,24 @@ def case(directory):
             failures.append("backend application row missing time")
             continue
         if in_window(row):
-            backend_ids.append(rid)
+            backend_counter[rid] += 1
         elif rid in client_counter:
             failures.append("cross-window backend evidence")
-    proxy_counter, backend_counter = Counter(proxy_ids), Counter(backend_ids)
     if proxy_counter != client_counter:
         failures.append("proxy/client request ID multiset mismatch")
     if backend_counter != client_counter:
         failures.append("backend/client request ID multiset mismatch")
 
     ids = backend_counter
-    node_requests = 0
-    exits = collections.defaultdict(set)
-    site_file = directory.parent/"sites.txt"
-    sites = int(site_file.read_text()) if site_file.exists() else 1
-    for row in node_rows:
-        if not in_window(row):
-            continue
-        node_requests += row.get("kind") in ("node_tcp", "node_udp")
-        if row.get("kind") == "node_request" and isinstance(row.get("request_id"), str):
-            rid = row["request_id"]
-            site, sep, _ = rid.partition("-")
-            if sites > 1 and sep and site.isdecimal() and int(site) < sites:
-                exits[site].add(row.get("node"))
-    node_ids = set(proxy_ids)
     result["duplicate_backend_deliveries"] = sum(max(0, n-1) for n in ids.values())
     result["node_requests"] = node_requests
-    result["backend_requests_without_proxy_evidence"] = len(set(backend_ids)-node_ids)
-    result["backend_deliveries"] = len(backend_ids)
-    result["client_deliveries"] = len(client_ids)
-    result["proxy_application_requests"] = len(proxy_ids)
+    result["backend_requests_without_proxy_evidence"] = sum(
+        1 for rid in backend_counter if rid not in proxy_counter)
+    result["backend_deliveries"] = sum(backend_counter.values())
+    result["client_deliveries"] = client_id_count
+    result["proxy_application_requests"] = sum(proxy_counter.values())
     result["passed"] = (
-        not failures and len(client_ids) == client.get("successes") and client.get("successes", 0) > 0
+        not failures and client_id_count == client.get("successes") and client.get("successes", 0) > 0
         and client.get("errors") == 0 and len(points) >= 2 and node_requests > 0
         and not result["duplicate_backend_deliveries"]
         and not result["backend_requests_without_proxy_evidence"]
